@@ -11702,6 +11702,65 @@ def build_calendar_comparison_rows(with_ot, without_ot, due_by_plan):
     return sort_calendar_preview_rows(rows)
 
 
+def collect_drawing_renames(original_rows, edited_rows, editable_columns, value_changed):
+    """Resolve names by stable job ID; do no I/O or queue calculation."""
+    original = {int(row["ID"]): row for _, row in original_rows.iterrows()
+                if pd.notna(row.get("ID"))}
+    renames = {}
+    other_changes = False
+    for _, row in edited_rows.iterrows():
+        if not safe_str(row.get("แผนงาน"), ""):
+            continue
+        try:
+            old = original.get(int(row.get("ID")))
+        except (TypeError, ValueError, OverflowError):
+            old = None
+        if old is None:
+            other_changes = True
+            continue
+        changed = [col for col in editable_columns if col in row.index
+                   and ((safe_str(old.get(col), "") != safe_str(row.get(col), ""))
+                        if col == "ชื่อ Drawing." else value_changed(col, old.get(col), row.get(col)))]
+        if "ชื่อ Drawing." in changed:
+            new_name = safe_str(row.get("ชื่อ Drawing."), "").strip()
+            if not new_name:
+                raise ValueError("กรุณาระบุชื่อ Drawing ใหม่")
+            key = (safe_str(old.get("แผนงาน"), ""), safe_str(old.get("ชื่อ Drawing."), ""))
+            if key in renames and renames[key]["new_drawing"] != new_name:
+                raise ValueError("Drawing เดียวกันต้องเปลี่ยนเป็นชื่อใหม่เดียวกันทุกแถว")
+            renames[key] = {"job_id": int(old["ID"]), "plan_code": key[0],
+                            "old_drawing": key[1], "new_drawing": new_name}
+        if any(col != "ชื่อ Drawing." for col in changed):
+            other_changes = True
+    if renames and other_changes:
+        raise ValueError("กรุณาบันทึกการเปลี่ยนชื่อ Drawing แยกจากการแก้ช่องอื่นหรือเพิ่มแถว เพื่อคงเวลา สถานะ และคิวเดิม")
+    return list(renames.values())
+
+
+def save_drawing_renames(renames):
+    """One atomic apply for all selected Drawings; never retry or fall back to PATCH."""
+    if st.session_state.get("user_role") != "admin":
+        raise ValueError("เฉพาะผู้ดูแลที่เปลี่ยนชื่อ Drawing ได้")
+    def command(action, data):
+        response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+
+            "/rest/v1/rpc/tpc_drawing_name_correction", headers=flow_api_headers(write=True),
+            json={"p_action": action, "p_data": data}, timeout=20)
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        if response.status_code not in (200, 201) or not isinstance(result, dict) or result.get("ok") is not True:
+            if response.status_code == 404:
+                raise ValueError("กรุณารัน TPC_Drawing_Name_Correction_Setup.sql ก่อนเปลี่ยนชื่อ Drawing")
+            raise ValueError((result.get("message") if isinstance(result, dict) else None)
+                             or "ยังไม่ยืนยันผลบันทึก กรุณารีเฟรชตรวจชื่อจริงก่อนลองซ้ำ")
+        return result
+    data = {"renames": renames}
+    preview = command("preview", data)
+    return command("apply", {**data, "expected_digest": preview["digest"],
+                            "actor": safe_str(st.session_state.get("username"), "admin") or "admin"})
+
+
 def plan_number_correction_command(action, data=None):
     """Only explicit tool actions use this service RPC; never fall back to partial REST edits."""
     response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/rpc/tpc_plan_number_correction",
@@ -13919,6 +13978,9 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 if df_db.empty:
                     st.info("ยังไม่มีข้อมูลใบงาน")
                     return
+                drawing_rename_saved = st.session_state.pop("drawing_rename_saved", None)
+                if drawing_rename_saved:
+                    st.success(drawing_rename_saved)
                 if st.session_state.pop("reset_cnc_editor_after_manual_save", False):
                     st.session_state.pop("editor_cnc_jobs_grid_main", None)
 
@@ -13930,6 +13992,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 active_jobs_editor_df["ลบ"] = st.session_state.active_select_all
 
                 with st.expander("📝 รายการสั่งผลิตในระบบ (ตารางสั่งการผลิต - ลิงก์เวลาลูกโซ่อัตโนมัติ)", expanded=True):
+                    st.caption("แก้ชื่อ Drawing เพียงแถวเดียว ระบบจะเปลี่ยนทุก Process และ QC ที่เชื่อมในแผนเดียวกันพร้อมกัน • กรุณาบันทึกแยกจากช่องอื่น")
                     if is_admin:
                         tool_col1, tool_col2 = st.columns([2.5, 7.5])
                         with tool_col1:
@@ -14291,6 +14354,27 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                         return True
                                     return old_dt.replace(second=0, microsecond=0) != new_dt.replace(second=0, microsecond=0)
                                 return normalize_filter_key(old_value) != normalize_filter_key(new_value)
+
+                            # Identifier-only edits use an isolated atomic service before any queue calculation.
+                            try:
+                                drawing_renames = collect_drawing_renames(
+                                    original_source, edited_jobs, editable_columns, editor_value_changed)
+                            except ValueError as exc:
+                                st.error("ยังไม่บันทึกข้อมูล: " + str(exc))
+                                return
+                            if drawing_renames:
+                                try:
+                                    result = save_drawing_renames(drawing_renames)
+                                except (ValueError, requests.RequestException) as exc:
+                                    st.error("ยังไม่ยืนยันการเปลี่ยนชื่อ Drawing: " + str(exc))
+                                    return
+                                st.cache_data.clear()
+                                st.session_state.pop("_tpc_flow_jobs_snapshot", None)
+                                st.session_state.reset_cnc_editor_after_manual_save = True
+                                st.session_state["drawing_rename_saved"] = (
+                                    f"เปลี่ยนชื่อ Drawing {len(drawing_renames)} รายการ พร้อมทุก Process และ QC ที่เชื่อมแล้ว "
+                                    f"(งานผลิต {result.get('counts', {}).get('cnc_jobs', 0)} แถว) • คง ID เวลา สถานะ และคิวเดิม")
+                                st.rerun()
 
                             # รวมข้อมูลที่ผู้ใช้เห็นใน editor กลับเข้าชุดเต็ม เพื่อให้คิวอื่นของเครื่องเดียวกันต่อเวลาได้ถูกต้อง
                             for _, edited_row in edited_jobs.iterrows():
