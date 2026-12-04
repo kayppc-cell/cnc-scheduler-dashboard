@@ -8906,6 +8906,48 @@ def render_department_operator_mode(training=False):
                         st.session_state["operator_live_clear_control"] = True
                     st.rerun()
 
+def render_outsource_quick_filters(jobs, prefix, selection_key=None):
+    """Filter the loaded rows only; never fetch, recalculate or persist jobs."""
+    def reset_selection():
+        if selection_key:
+            st.session_state.pop(selection_key, None)
+    st.markdown("**⚡ ตัวกรองด่วน**")
+    plan_col, machine_col, search_col = st.columns([1, 1, 2])
+    plan_options = sorted({safe_str(v) for v in jobs["แผนงาน"] if safe_str(v)})
+    machine_options = sorted({safe_str(v) for v in jobs["เลือกเครื่องจักร"] if safe_str(v)})
+    for field, options in (("plan", plan_options), ("machine", machine_options)):
+        key = prefix + "_" + field
+        if st.session_state.get(key) not in [None] + options:
+            st.session_state.pop(key, None)
+            reset_selection()
+    selected_plan = plan_col.selectbox("📌 แผนงาน", [None] + plan_options,
+        format_func=lambda value: "ทุกแผนงาน" if value is None else value,
+        key=prefix + "_plan", on_change=reset_selection)
+    selected_machine = machine_col.selectbox("🏭 เครื่องจักร", [None] + machine_options,
+        format_func=lambda value: "ทุกเครื่อง" if value is None else value,
+        key=prefix + "_machine", on_change=reset_selection)
+    search = search_col.text_input("🔎 ค้นหา Drawing / ขั้นตอน", key=prefix + "_search",
+        placeholder="พิมพ์บางส่วนของชื่อ Drawing หรือขั้นตอน", on_change=reset_selection)
+    def clear_filters():
+        for suffix in ("_plan", "_machine", "_search"):
+            st.session_state.pop(prefix + suffix, None)
+        reset_selection()
+    st.button("↩️ ล้างตัวกรอง", key=prefix + "_clear", on_click=clear_filters)
+    mask = pd.Series(True, index=jobs.index)
+    if selected_plan is not None:
+        mask &= jobs["แผนงาน"].map(safe_str).eq(selected_plan)
+    if selected_machine is not None:
+        mask &= jobs["เลือกเครื่องจักร"].map(safe_str).eq(selected_machine)
+    query = normalize_filter_key(search)
+    if query:
+        drawing_match = jobs["ชื่อ Drawing."].map(normalize_filter_key).str.contains(query, regex=False, na=False)
+        step_match = jobs["ขั้นตอน (Step)"].map(normalize_filter_key).str.contains(query, regex=False, na=False)
+        mask &= drawing_match | step_match
+    filtered = jobs.loc[mask].copy()
+    st.caption(f"แสดง {len(filtered):,} จาก {len(jobs):,} รายการ")
+    return filtered
+
+
 def render_outsource_management(df_all):
     """แผงตัดงานออกจากระบบผลิตภายในและเก็บสถิติจ้างภายนอกสำหรับ Admin"""
     active_statuses = ["🟧 รอคิวผลิต", "🟦 กำลังผลิต", "🟨 พักงาน (รอวัสดุ)"]
@@ -8934,109 +8976,125 @@ def render_outsource_management(df_all):
             elif eligible_jobs.empty:
                 st.info("ไม่มีคิวงานที่สามารถเลือกส่งจ้างภายนอกได้")
             else:
-                eligible_jobs = eligible_jobs.sort_values(
-                    by=["เลือกเครื่องจักร", "วัน-เวลาขึ้นงาน", "ID"], na_position="last"
-                )
-                outsource_options = eligible_jobs["ID"].apply(safe_int).tolist()
-                outsource_rows = {safe_int(row["ID"]): row for _, row in eligible_jobs.iterrows()}
-                selected_outsource_id = st.selectbox(
-                    "เลือกคิว/Step ที่ต้องการส่งจ้าง",
-                    outsource_options,
-                    format_func=lambda job_id: (
-                        f"{safe_str(outsource_rows[job_id].get('เลือกเครื่องจักร'), '-')} | "
-                        f"แผน {safe_str(outsource_rows[job_id].get('แผนงาน'), '-')} | "
-                        f"Drawing {safe_str(outsource_rows[job_id].get('ชื่อ Drawing.'), '-')} | "
-                        f"{safe_str(outsource_rows[job_id].get('สถานะงาน'), '-')}"
-                    ),
-                    key="dashboard_outsource_job_select"
-                )
-                selected_row = outsource_rows[selected_outsource_id]
-                outsource_progress = normalize_step_progress(
-                    selected_row.get("ติดตาม Step"), selected_row.get("ขั้นตอน (Step)"),
-                    selected_row.get("สถานะงาน"), selected_row.get("เริ่มจริง"), selected_row.get("เสร็จจริง")
-                )
-                outsource_index = safe_int(outsource_progress.get("current_index"), 0)
-                outsource_steps = outsource_progress.get("steps", [])
-                outsource_step = outsource_steps[outsource_index] if outsource_steps and outsource_index < len(outsource_steps) else {}
-                current_step_name = safe_str(
-                    outsource_step.get("name"), safe_str(selected_row.get("ขั้นตอน (Step)"), "-")
-                )
-                st.info(
-                    f"เครื่อง **{safe_str(selected_row.get('เลือกเครื่องจักร'), '-')}** | "
-                    f"แผน **{safe_str(selected_row.get('แผนงาน'), '-')}** | "
-                    f"Drawing **{safe_str(selected_row.get('ชื่อ Drawing.'), '-')}** | "
-                    f"Step **{current_step_name}**"
-                )
-                default_sent = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
-                with st.form(f"dashboard_send_outsource_form_{selected_outsource_id}"):
-                    vendor_input = st.text_input("ผู้รับจ้าง / บริษัทภายนอก *")
-                    os1, os2 = st.columns(2)
-                    sent_date = os1.date_input("วันที่ส่งออก", default_sent.date(), format="DD/MM/YYYY")
-                    sent_time = os2.time_input("เวลาส่งออก", default_sent.time())
-                    outsource_note = st.text_area("หมายเหตุ / ขอบเขตงานที่ส่งจ้าง")
-                    outsource_confirm = st.checkbox("ยืนยันตัด Step นี้ออกจากระบบผลิตภายในแบบถาวรและส่งจ้างภายนอก")
-                    outsource_submit = st.form_submit_button("🟣 ยืนยันตัดส่งจ้างภายนอก", type="primary", use_container_width=True)
-                if outsource_submit:
-                    sent_at = datetime.combine(sent_date, sent_time)
-                    if not vendor_input.strip():
-                        st.warning("กรุณาระบุผู้รับจ้างหรือบริษัทภายนอก")
-                    elif not outsource_confirm:
-                        st.warning("กรุณาติ๊กยืนยันการตัดงานออกจากระบบผลิตภายใน")
+                eligible_jobs = render_outsource_quick_filters(
+                    eligible_jobs, "dashboard_outsource_send_filter", "dashboard_outsource_job_select")
+                if eligible_jobs.empty:
+                    st.info("ไม่พบคิวงานตามตัวกรอง ลองเปลี่ยนเงื่อนไขหรือล้างตัวกรอง")
+                else:
+                    eligible_jobs = eligible_jobs.sort_values(
+                        by=["เลือกเครื่องจักร", "วัน-เวลาขึ้นงาน", "ID"], na_position="last"
+                    )
+                    outsource_options = eligible_jobs["ID"].apply(safe_int).tolist()
+                    outsource_rows = {safe_int(row["ID"]): row for _, row in eligible_jobs.iterrows()}
+                    if st.session_state.get("dashboard_outsource_job_select") not in outsource_options:
+                        st.session_state.pop("dashboard_outsource_job_select", None)
+                    selected_outsource_id = st.selectbox(
+                        "เลือกคิว/Step ที่ต้องการส่งจ้าง",
+                        outsource_options,
+                        format_func=lambda job_id: (
+                            f"{safe_str(outsource_rows[job_id].get('เลือกเครื่องจักร'), '-')} | "
+                            f"แผน {safe_str(outsource_rows[job_id].get('แผนงาน'), '-')} | "
+                            f"Drawing {safe_str(outsource_rows[job_id].get('ชื่อ Drawing.'), '-')} | "
+                            f"{safe_str(outsource_rows[job_id].get('สถานะงาน'), '-')}"
+                        ),
+                        index=None, placeholder="เลือกคิว/Step หลังกรองข้อมูล",
+                        key="dashboard_outsource_job_select"
+                    )
+                    if selected_outsource_id is None:
+                        st.info("กรุณาเลือกคิว/Step ที่ต้องการส่งจ้างจากรายการด้านบน")
                     else:
-                        if outsource_step.get("started_at"):
-                            outsource_step["pending_pause_started_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")
-                        outsource_step["outsource_vendor"] = vendor_input.strip()
-                        outsource_step["outsource_sent_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")
-                        outsource_step.pop("outsource_due_at", None)
-                        outsource_step["outsource_note"] = outsource_note.strip() or None
-                        outsource_step.pop("outsource_received_at", None)
-                        payload = {
-                            "status": "🟣 ส่งจ้างภายนอก", "actual_finish": None,
-                            "hold_started_at": None, "step_progress": outsource_progress
-                        }
-                        if update_supabase_job(selected_outsource_id, payload):
-                            log_job_event(
-                                selected_outsource_id, safe_str(selected_row.get("แผนงาน"), "-"),
-                                safe_str(selected_row.get("ชื่อ Drawing."), "-"),
-                                safe_str(selected_row.get("เลือกเครื่องจักร"), "-"), "Send Outsource",
-                                outsource_index + 1, current_step_name,
-                                reason=f"ตัดส่งจ้างภายนอก: {vendor_input.strip()}",
-                                note=f"วันที่ส่ง {sent_at.strftime('%d/%m/%Y %H:%M')}" + (f" | {outsource_note.strip()}" if outsource_note.strip() else "")
-                            )
-                            st.session_state["dashboard_outsource_sent_receipt"] = (
-                                f"แผน {safe_str(selected_row.get('แผนงาน'), '-')} | "
-                                f"Drawing {safe_str(selected_row.get('ชื่อ Drawing.'), '-')} | "
-                                f"Step {current_step_name} | ผู้รับจ้าง {vendor_input.strip()}"
-                            )
-                            st.toast("ตัดงานออกจากระบบผลิตภายในและบันทึกสถิติแล้ว", icon="🟣")
-                            st.rerun()
-                        else:
-                            st.error("บันทึกส่งจ้างภายนอกไม่สำเร็จ")
+                        selected_row = outsource_rows[selected_outsource_id]
+                        outsource_progress = normalize_step_progress(
+                            selected_row.get("ติดตาม Step"), selected_row.get("ขั้นตอน (Step)"),
+                            selected_row.get("สถานะงาน"), selected_row.get("เริ่มจริง"), selected_row.get("เสร็จจริง")
+                        )
+                        outsource_index = safe_int(outsource_progress.get("current_index"), 0)
+                        outsource_steps = outsource_progress.get("steps", [])
+                        outsource_step = outsource_steps[outsource_index] if outsource_steps and outsource_index < len(outsource_steps) else {}
+                        current_step_name = safe_str(
+                            outsource_step.get("name"), safe_str(selected_row.get("ขั้นตอน (Step)"), "-")
+                        )
+                        st.info(
+                            f"เครื่อง **{safe_str(selected_row.get('เลือกเครื่องจักร'), '-')}** | "
+                            f"แผน **{safe_str(selected_row.get('แผนงาน'), '-')}** | "
+                            f"Drawing **{safe_str(selected_row.get('ชื่อ Drawing.'), '-')}** | "
+                            f"Step **{current_step_name}**"
+                        )
+                        default_sent = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
+                        with st.form(f"dashboard_send_outsource_form_{selected_outsource_id}"):
+                            vendor_input = st.text_input("ผู้รับจ้าง / บริษัทภายนอก *")
+                            os1, os2 = st.columns(2)
+                            sent_date = os1.date_input("วันที่ส่งออก", default_sent.date(), format="DD/MM/YYYY")
+                            sent_time = os2.time_input("เวลาส่งออก", default_sent.time())
+                            outsource_note = st.text_area("หมายเหตุ / ขอบเขตงานที่ส่งจ้าง")
+                            outsource_confirm = st.checkbox("ยืนยันตัด Step นี้ออกจากระบบผลิตภายในแบบถาวรและส่งจ้างภายนอก")
+                            outsource_submit = st.form_submit_button("🟣 ยืนยันตัดส่งจ้างภายนอก", type="primary", use_container_width=True)
+                        if outsource_submit:
+                            sent_at = datetime.combine(sent_date, sent_time)
+                            if not vendor_input.strip():
+                                st.warning("กรุณาระบุผู้รับจ้างหรือบริษัทภายนอก")
+                            elif not outsource_confirm:
+                                st.warning("กรุณาติ๊กยืนยันการตัดงานออกจากระบบผลิตภายใน")
+                            else:
+                                if outsource_step.get("started_at"):
+                                    outsource_step["pending_pause_started_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")
+                                outsource_step["outsource_vendor"] = vendor_input.strip()
+                                outsource_step["outsource_sent_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")
+                                outsource_step.pop("outsource_due_at", None)
+                                outsource_step["outsource_note"] = outsource_note.strip() or None
+                                outsource_step.pop("outsource_received_at", None)
+                                payload = {
+                                    "status": "🟣 ส่งจ้างภายนอก", "actual_finish": None,
+                                    "hold_started_at": None, "step_progress": outsource_progress
+                                }
+                                if update_supabase_job(selected_outsource_id, payload):
+                                    log_job_event(
+                                        selected_outsource_id, safe_str(selected_row.get("แผนงาน"), "-"),
+                                        safe_str(selected_row.get("ชื่อ Drawing."), "-"),
+                                        safe_str(selected_row.get("เลือกเครื่องจักร"), "-"), "Send Outsource",
+                                        outsource_index + 1, current_step_name,
+                                        reason=f"ตัดส่งจ้างภายนอก: {vendor_input.strip()}",
+                                        note=f"วันที่ส่ง {sent_at.strftime('%d/%m/%Y %H:%M')}" + (f" | {outsource_note.strip()}" if outsource_note.strip() else "")
+                                    )
+                                    st.session_state["dashboard_outsource_sent_receipt"] = (
+                                        f"แผน {safe_str(selected_row.get('แผนงาน'), '-')} | "
+                                        f"Drawing {safe_str(selected_row.get('ชื่อ Drawing.'), '-')} | "
+                                        f"Step {current_step_name} | ผู้รับจ้าง {vendor_input.strip()}"
+                                    )
+                                    st.toast("ตัดงานออกจากระบบผลิตภายในและบันทึกสถิติแล้ว", icon="🟣")
+                                    st.rerun()
+                                else:
+                                    st.error("บันทึกส่งจ้างภายนอกไม่สำเร็จ")
 
         with receive_tab:
             if outsourced_jobs.empty:
                 st.info("ยังไม่มีประวัติงานที่ตัดส่งจ้างภายนอก")
             else:
-                outsourced_jobs = outsourced_jobs.sort_values(by=["เลือกเครื่องจักร", "ID"])
-                for _, outsource_row in outsourced_jobs.iterrows():
-                    progress = normalize_step_progress(
-                        outsource_row.get("ติดตาม Step"), outsource_row.get("ขั้นตอน (Step)"),
-                        outsource_row.get("สถานะงาน"), outsource_row.get("เริ่มจริง"), outsource_row.get("เสร็จจริง")
-                    )
-                    step_index = safe_int(progress.get("current_index"), 0)
-                    steps = progress.get("steps", [])
-                    step_item = steps[step_index] if steps and step_index < len(steps) else {}
-                    sent_at = parse_flexible_datetime(step_item.get("outsource_sent_at"))
-                    sent_text = sent_at.strftime("%d/%m/%Y %H:%M") if sent_at is not None and pd.notna(sent_at) else "-"
-                    vendor = safe_str(step_item.get("outsource_vendor"), "ไม่ระบุผู้รับจ้าง")
-                    note = safe_str(step_item.get("outsource_note"), "-")
-                    st.info(
-                        f"เครื่อง **{safe_str(outsource_row.get('เลือกเครื่องจักร'), '-')}** | "
-                        f"แผน **{safe_str(outsource_row.get('แผนงาน'), '-')}** | "
-                        f"Drawing **{safe_str(outsource_row.get('ชื่อ Drawing.'), '-')}** | "
-                        f"Step **{safe_str(step_item.get('name'), '-')}** | ผู้รับจ้าง **{vendor}** | "
-                        f"วันที่ส่ง **{sent_text}** | หมายเหตุ **{note}**"
-                    )
+                outsourced_jobs = render_outsource_quick_filters(
+                    outsourced_jobs, "dashboard_outsource_history_filter")
+                if outsourced_jobs.empty:
+                    st.info("ไม่พบประวัติตามตัวกรอง ลองเปลี่ยนเงื่อนไขหรือล้างตัวกรอง")
+                else:
+                    outsourced_jobs = outsourced_jobs.sort_values(by=["เลือกเครื่องจักร", "ID"])
+                    for _, outsource_row in outsourced_jobs.iterrows():
+                        progress = normalize_step_progress(
+                            outsource_row.get("ติดตาม Step"), outsource_row.get("ขั้นตอน (Step)"),
+                            outsource_row.get("สถานะงาน"), outsource_row.get("เริ่มจริง"), outsource_row.get("เสร็จจริง")
+                        )
+                        step_index = safe_int(progress.get("current_index"), 0)
+                        steps = progress.get("steps", [])
+                        step_item = steps[step_index] if steps and step_index < len(steps) else {}
+                        sent_at = parse_flexible_datetime(step_item.get("outsource_sent_at"))
+                        sent_text = sent_at.strftime("%d/%m/%Y %H:%M") if sent_at is not None and pd.notna(sent_at) else "-"
+                        vendor = safe_str(step_item.get("outsource_vendor"), "ไม่ระบุผู้รับจ้าง")
+                        note = safe_str(step_item.get("outsource_note"), "-")
+                        st.info(
+                            f"เครื่อง **{safe_str(outsource_row.get('เลือกเครื่องจักร'), '-')}** | "
+                            f"แผน **{safe_str(outsource_row.get('แผนงาน'), '-')}** | "
+                            f"Drawing **{safe_str(outsource_row.get('ชื่อ Drawing.'), '-')}** | "
+                            f"Step **{safe_str(step_item.get('name'), '-')}** | ผู้รับจ้าง **{vendor}** | "
+                            f"วันที่ส่ง **{sent_text}** | หมายเหตุ **{note}**"
+                        )
 
 def history_archive_password():
     try:
