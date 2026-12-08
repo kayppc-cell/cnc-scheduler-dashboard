@@ -1130,6 +1130,50 @@ def flow_job_is_blocked(row):
             or first_valid_datetime(match.iloc[0].get("เสร็จจริง")) is None)
 
 
+def shop_piece_start_candidate(ordered_jobs, snapshot):
+    """Choose the first released waiting job in the same forecast order used by its cards."""
+    if not isinstance(ordered_jobs, pd.DataFrame) or ordered_jobs.empty:
+        return None
+    records = ordered_jobs.to_dict("records")
+    if any(any(word in safe_str(row.get("สถานะงาน")) for word in ("กำลังผลิต", "พักงาน", "รอวัสดุ")) for row in records):
+        return None
+    completed = {}
+    previous_ids = {flow_previous_job_id(row) for row in records} - {0}
+    if previous_ids and isinstance(snapshot, pd.DataFrame) and not snapshot.empty and "ID" in snapshot:
+        predecessors = snapshot[snapshot["ID"].map(safe_int).isin(previous_ids)]
+        for row in predecessors.to_dict("records"):
+            job_id = safe_int(row.get("ID"))
+            if job_id not in completed:
+                completed[job_id] = ("เสร็จสิ้น" in safe_str(row.get("สถานะงาน"))
+                                     and first_valid_datetime(row.get("เสร็จจริง")) is not None)
+    for row in records:
+        previous = flow_previous_job_id(row)
+        if "รอคิว" in safe_str(row.get("สถานะงาน")) and (not previous or completed.get(previous, False)):
+            return safe_int(row.get("ID")) or None
+    return None
+
+
+def shop_piece_fresh_start_candidate(jobs, machine):
+    """Recalculate only on confirmation, using one fresh full snapshot for all dependencies."""
+    if not isinstance(jobs, pd.DataFrame) or jobs.empty:
+        return None
+    machine_jobs = jobs[jobs["เลือกเครื่องจักร"].eq(machine) & jobs["สถานะงาน"].isin(
+        ["🟧 รอคิวผลิต", "🟦 กำลังผลิต", "🟨 พักงาน (รอวัสดุ)"])].copy()
+    if machine_jobs.empty:
+        return None
+    had_snapshot = "_tpc_flow_jobs_snapshot" in st.session_state
+    previous_snapshot = st.session_state.get("_tpc_flow_jobs_snapshot")
+    try:
+        st.session_state["_tpc_flow_jobs_snapshot"] = jobs
+        ordered = calculate_production_chain(machine_jobs, active_only=True)
+        return shop_piece_start_candidate(ordered, jobs)
+    finally:
+        if had_snapshot:
+            st.session_state["_tpc_flow_jobs_snapshot"] = previous_snapshot
+        else:
+            st.session_state.pop("_tpc_flow_jobs_snapshot", None)
+
+
 def build_shop_incoming_context(row, snapshot, forecast):
     """Resolve dependencies by job ID, never by Drawing text or machine name."""
     if not isinstance(snapshot, pd.DataFrame) or snapshot.empty or "ID" not in snapshot:
@@ -10567,6 +10611,234 @@ def unified_route_preview(stages, jobs, now):
     return output
 
 
+def parse_tpc_excel(content):
+    """Read the agreed form only. No formulas, network, workbook rewriting or optional imports at app startup."""
+    import zipfile
+    import posixpath
+    import xml.etree.ElementTree as ET
+    from decimal import Decimal, InvalidOperation
+    if not isinstance(content, bytes) or not 0 < len(content) <= 5 * 1024 * 1024:
+        raise ValueError("ไฟล์ต้องเป็น .xlsx ขนาดไม่เกิน 5 MB")
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            infos = archive.infolist()
+            if len(infos) > 500 or sum(i.file_size for i in infos) > 20 * 1024 * 1024:
+                raise ValueError("ไฟล์มีขนาดข้อมูลภายในมากเกินแบบฟอร์มที่รองรับ")
+            if any(i.flag_bits & 1 or "vbaProject" in i.filename for i in infos):
+                raise ValueError("ไม่รองรับไฟล์ที่เข้ารหัสหรือมี Macro")
+            def xml(path):
+                raw = archive.read(path)
+                if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+                    raise ValueError("รูปแบบ XML ในไฟล์ไม่รองรับ")
+                return ET.fromstring(raw)
+            book = xml("xl/workbook.xml")
+            sheet = next((s for s in book.findall("m:sheets/m:sheet", ns) if s.get("name") == "กรอกข้อมูล"), None)
+            if sheet is None:
+                raise ValueError("ไม่พบแท็บ ‘กรอกข้อมูล’ กรุณาใช้ฟอร์ม TPC เดิม ไม่ใช้แท็บตัวอย่าง")
+            rel_id = sheet.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+            rels = {r.get("Id"): r for r in xml("xl/_rels/workbook.xml.rels")}
+            rel = rels.get(rel_id)
+            if rel is None or rel.get("TargetMode") == "External":
+                raise ValueError("ลิงก์แท็บข้อมูลไม่ถูกต้อง")
+            target = rel.get("Target", "")
+            path = posixpath.normpath(target.lstrip("/") if target.startswith("/") else posixpath.join("xl", target))
+            if not path.startswith("xl/") or ".." in path.split("/"):
+                raise ValueError("ตำแหน่งแท็บข้อมูลไม่ถูกต้อง")
+            strings = []
+            if "xl/sharedStrings.xml" in archive.namelist():
+                strings = ["".join(t.text or "" for t in item.iter("{" + ns["m"] + "}t"))
+                           for item in xml("xl/sharedStrings.xml").findall("m:si", ns)]
+            cells = {}
+            for cell in xml(path).findall("m:sheetData/m:row/m:c", ns):
+                address = cell.get("r", "")
+                match = re.fullmatch(r"([A-Z]+)([1-9][0-9]*)", address)
+                if not match:
+                    raise ValueError("พิกัดช่องข้อมูลใน Excel ไม่ถูกต้อง")
+                col, row = match.group(1), int(match.group(2))
+                col_number = 0
+                for letter in col:
+                    col_number = col_number * 26 + ord(letter) - 64
+                relevant = address in ("D5", "D6") or row == 9 and 2 <= col_number <= 15 or row >= 10 and col_number >= 2
+                if not relevant:
+                    continue
+                if cell.find("m:f", ns) is not None:
+                    raise ValueError(f"ช่อง {address}: กรุณาใส่ค่าจริงแทนสูตร Excel")
+                value = cell.find("m:v", ns)
+                value = value.text if value is not None and value.text is not None else ""
+                kind = cell.get("t")
+                if kind == "s":
+                    string_index = int(value)
+                    if not 0 <= string_index < len(strings):
+                        raise ValueError(f"ช่อง {address}: ข้อมูลข้อความอ้างอิงไม่ถูกต้อง")
+                    value = strings[string_index]
+                elif kind == "inlineStr":
+                    value = "".join(t.text or "" for t in cell.findall("m:is//m:t", ns))
+                elif kind in ("b", "e", "d") and value:
+                    raise ValueError(f"ช่อง {address}: รูปแบบข้อมูลไม่ถูกต้อง")
+                value = str(value).strip()
+                if row >= 10 and col_number > 15 and value:
+                    raise ValueError("รองรับสูงสุด 6 Process ในคอลัมน์ B–O กรุณาตรวจข้อมูลที่เพิ่มนอกตาราง")
+                if row > 209 and value:
+                    raise ValueError("รองรับข้อมูลแถว 10–209 เท่านั้น กรุณาแยกไฟล์เมื่อเกิน 200 Drawing")
+                if address in cells:
+                    raise ValueError(f"ช่อง {address} ซ้ำในไฟล์")
+                cells[address] = value
+    except (zipfile.BadZipFile, KeyError, IndexError, ET.ParseError, RuntimeError, OSError) as exc:
+        raise ValueError("อ่านไฟล์ไม่ได้ กรุณาบันทึกเป็น Excel .xlsx ด้วยฟอร์ม TPC") from exc
+    expected_headers = ["Drawing *", "จำนวนชิ้น *"]
+    for number in range(1, 7):
+        expected_headers.extend([f"เครื่อง Process {number}", f"เวลา P{number}\n(ชม.)"])
+    if [cells.get(f"{chr(66+i)}9", "").replace("\r\n", "\n") for i in range(14)] != expected_headers:
+        raise ValueError("หัวตารางไม่ตรงแบบฟอร์ม TPC กรุณาอย่าย้าย/เปลี่ยนชื่อคอลัมน์")
+    plan, material = cells.get("D5", ""), cells.get("D6", "")
+    if not plan or len(plan) > 100 or len(material) > 100:
+        raise ValueError("กรุณากรอกเลขแผนที่ D5 (ไม่เกิน 100 ตัวอักษร)")
+    rows, seen = [], set()
+    def number(value, address):
+        try:
+            parsed = Decimal(value)
+        except InvalidOperation as exc:
+            raise ValueError(f"ช่อง {address}: ต้องเป็นตัวเลข เช่น 1.5 ไม่ใช้ 1:30") from exc
+        if not parsed.is_finite():
+            raise ValueError(f"ช่อง {address}: ตัวเลขไม่ถูกต้อง")
+        return parsed
+    for row in range(10, 210):
+        values = [cells.get(f"{chr(col)}{row}", "") for col in range(66, 80)]
+        if not any(values):
+            continue
+        drawing = values[0]
+        if not drawing or len(drawing) > 250 or drawing.casefold() in seen:
+            raise ValueError(f"แถว {row}: Drawing ว่าง ยาวเกิน 250 ตัวอักษร หรือซ้ำในไฟล์")
+        seen.add(drawing.casefold())
+        qty = number(values[1], f"C{row}")
+        if qty != qty.to_integral_value() or not 1 <= qty <= 1000000:
+            raise ValueError(f"แถว {row}: จำนวนชิ้นต้องเป็นจำนวนเต็มบวก")
+        stages, ended = [], False
+        for i in range(6):
+            machine, hours = values[2+2*i:4+2*i]
+            if not machine and not hours:
+                ended = True
+                continue
+            if ended or machine not in MACHINE_LIST or not hours:
+                raise ValueError(f"แถว {row} Process {i+1}: เลือกเครื่องและใส่เวลาให้ครบ เรียง Process โดยไม่เว้นช่อง")
+            hours = number(hours, f"{chr(69+2*i)}{row}")
+            if not Decimal('0.000001') <= hours <= 100000:
+                raise ValueError(f"แถว {row} Process {i+1}: เวลาต้องมากกว่า 0 และไม่เกิน 100,000 ชั่วโมง")
+            minutes = (hours * 60).quantize(Decimal('0.000001'))
+            stages.append({"machine_name": machine, "minutes": float(minutes)})
+        if not stages:
+            raise ValueError(f"แถว {row}: ต้องมีอย่างน้อยหนึ่ง Process")
+        rows.append({"excel_row": row, "drawing_name": drawing, "qty": int(qty), "stages": stages})
+    if not rows:
+        raise ValueError("ยังไม่มี Drawing ในแท็บ ‘กรอกข้อมูล’ เริ่มกรอกที่แถว 10")
+    return {"plan_code": plan, "material": material, "rows": rows}
+
+
+def excel_import_command(action, payload):
+    if st.session_state.get("user_role") != "admin":
+        raise ValueError("เฉพาะผู้ดูแลเท่านั้นที่นำเข้า Excel ได้")
+    response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/rpc/tpc_excel_import",
+                             headers=flow_api_headers(write=True),
+                             json={"p_action": action, "p_data": payload}, timeout=90 if action == "commit" else 45)
+    if response.status_code == 404:
+        raise ValueError("กรุณารัน TPC_Excel_Import_Setup.sql ใน Supabase ของ TPC ก่อน")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise ValueError("ยังยืนยันผลจากฐานข้อมูลไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ") from exc
+    if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
+        raise ValueError(result.get("message", "นำเข้าไม่สำเร็จ") if isinstance(result, dict) else "คำตอบจากฐานข้อมูลไม่ถูกต้อง")
+    return result
+
+
+def render_tpc_excel_import():
+    if st.session_state.get("user_role") != "admin":
+        return
+    with st.expander("📥 นำเข้าใบสั่งผลิตจาก Excel — หนึ่งไฟล์ต่อหนึ่งเลขแผน", expanded=False):
+        if not st.checkbox("เปิดนำเข้า Excel", key="excel_import_open"):
+            return
+        st.caption("ใช้แท็บ ‘กรอกข้อมูล’ ของฟอร์ม TPC • สูงสุด 200 Drawing / ใบละ 6 Process • เวลารวมจำนวนชิ้นและ Setup แล้ว ไม่คูณจำนวนซ้ำ")
+        uploaded = st.file_uploader("เลือกไฟล์ Excel ที่กรอกแล้ว (.xlsx)", type=["xlsx"], key="excel_import_file")
+        if uploaded is None:
+            return
+        content = uploaded.getvalue()
+        file_hash = hashlib.sha256(content).hexdigest()
+        state = st.session_state.get("_tpc_excel_import")
+        if not state or state.get("file_hash") != file_hash:
+            state = {"file_hash": file_hash, "request_key": str(uuid.uuid4())}
+            st.session_state["_tpc_excel_import"] = state
+        if state.get("receipt"):
+            result = state["receipt"]
+            st.success(f"นำเข้าแผน {result['plan_code']} สำเร็จ {result['new_count']} Drawing • ข้ามงานเก่า {result['same_count']} • ยังไม่นำเข้ารายการขัดแย้ง {result['conflict_count']}")
+            st.button("✓ บันทึกไฟล์นี้แล้ว", disabled=True, key="excel_import_saved", use_container_width=True)
+            st.caption("หากเพิ่ม Drawing ใหม่ลงไฟล์เดิม ให้เลือกไฟล์ที่บันทึกใหม่แล้วตรวจอีกครั้ง ระบบจะข้ามงานที่นำเข้าไปแล้ว")
+            return
+        if state.get("uncertain"):
+            st.warning("ยังยืนยันผลบันทึกไม่ได้ กรุณาตรวจผลก่อนกดนำเข้าซ้ำ")
+            if st.button("🔎 ตรวจผลการนำเข้าครั้งล่าสุด", key="excel_import_status"):
+                try:
+                    result = excel_import_command("status", {"request_key": state["request_key"]})
+                    if result.get("committed"):
+                        state["receipt"] = result
+                        clear_shop_work_caches()
+                        st.rerun()
+                    else:
+                        st.info("ยังไม่พบผลสำเร็จ อาจกำลังบันทึกอยู่ ให้รอสักครู่แล้วตรวจอีกครั้ง หรือกดตรวจไฟล์ใหม่เพื่ออ่านรายการล่าสุด")
+                except (ValueError, requests.RequestException) as exc:
+                    st.error(str(exc))
+        if st.button("🔍 ตรวจไฟล์และดูงานใหม่ก่อนบันทึก", key="excel_import_preview"):
+            state.pop("preview", None)
+            try:
+                parsed = parse_tpc_excel(content)
+                result = excel_import_command("preview", parsed)
+                state["payload"], state["preview"] = parsed, result
+                state.pop("uncertain", None)
+                # Keep the same request key after a timeout: retry must refer to the same import.
+            except (ValueError, requests.RequestException) as exc:
+                st.error(str(exc))
+        preview = state.get("preview")
+        if not preview:
+            return
+        st.markdown(f"**แผน {preview['plan_code']} — งานใหม่ {preview['new_count']} / งานเก่าข้าม {preview['same_count']} / ต้องตรวจสอบ {preview['conflict_count']} Drawing**")
+        st.caption(f"QC หลังผลิตครบ: {preview['qc_assignee']} • แผนตรวจ {preview['qc_minutes']} นาที • ลำดับงานใหม่ตามแถว Excel")
+        st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "จำนวน": r["qty"],
+            "Process": len(r["stages"]), "ผลตรวจ": {"new": "🟢 งานใหม่", "same": "ข้ามงานเก่า", "conflict": "⚠️ ต้องตรวจสอบ"}[r["kind"]],
+            "รายละเอียด": r["reason"]} for r in preview["rows"]]), hide_index=True, use_container_width=True)
+        if preview["conflict_count"]:
+            st.warning("รายการที่ต้องตรวจสอบจะไม่นำเข้าและไม่เขียนทับ หากต้องการแก้งานเดิม ให้ใช้เมนูแก้ข้อมูลของงานนั้น")
+        if preview.get("forecast"):
+            st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "Process": r["process"],
+                "เครื่องจักร": r["machine_name"], "เวลารวม (ชม.)": round(float(r["minutes"])/60, 6),
+                "เริ่มคาดการณ์": flow_display_time(r["start_at"]), "จบคาดการณ์": flow_display_time(r["finish_at"])}
+                for r in preview["forecast"]]), hide_index=True, use_container_width=True)
+        st.caption("เวลาคาดการณ์ตามคิวและปฏิทินปัจจุบัน อาจเปลี่ยนเมื่อมีการทำงานหรือเพิ่มคิว • ไม่ Start อัตโนมัติ • Process ถัดไปรอขั้นก่อนหน้าจบ")
+        if preview["new_count"] == 0:
+            st.info("ไม่มีงานใหม่ให้บันทึก")
+            return
+        with st.form("excel_import_confirm_" + file_hash + preview["digest"]):
+            confirmed = st.checkbox(f"ยืนยันเพิ่มเฉพาะงานใหม่ {preview['new_count']} Drawing และข้ามงานเก่า/รายการขัดแย้ง โดยไม่เขียนทับ")
+            submitted = st.form_submit_button("💾 นำเข้างานใหม่ต่อท้ายคิว", type="primary", use_container_width=True)
+        if submitted:
+            if not confirmed:
+                st.warning("กรุณาตรวจรายการและติ๊กยืนยันก่อนบันทึก")
+                return
+            try:
+                result = excel_import_command("commit", {**state["payload"], "expected_digest": preview["digest"],
+                    "request_key": state["request_key"], "confirm_new_only": True, "file_name": uploaded.name,
+                    "actor": safe_str(st.session_state.get("username"), "admin")})
+                if result.get("committed") is not True:
+                    raise ValueError("ฐานข้อมูลยังไม่ยืนยันผลสำเร็จ")
+            except (ValueError, requests.RequestException) as exc:
+                state["uncertain"] = True
+                state.pop("preview", None)
+                st.error("ยังยืนยันผลนำเข้าไม่ได้: " + str(exc) + " • ใช้ปุ่มตรวจผลก่อนทำซ้ำ")
+                return
+            state["receipt"] = result
+            clear_shop_work_caches()
+            st.rerun()
+
+
 @st.fragment
 def render_unified_production_creation(templates):
     with st.expander("📝 สร้างใบงาน Production — Template / QR / กรอกเอง", expanded=False):
@@ -12907,13 +13179,13 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                 ]
                 if not first_paused.empty:
                     piece_resume_allowed_id = safe_int(first_paused.iloc[0]["ID"])
-            next_available_start_found = False
             render_shop_qc_ng_alerts(selected_m, set(active_queue_order_ids))
             rework_cycles, rework_labels_ready = load_shop_rework_cycles(m_active)
             if not rework_labels_ready:
                 st.caption("ยังตรวจป้ายงานตีกลับแก้ไขได้ไม่ครบ กรุณารีเฟรชเพื่อตรวจป้ายอีกครั้ง")
 
             incoming_snapshot = st.session_state.get("_tpc_flow_jobs_snapshot")
+            piece_start_allowed_id = shop_piece_start_candidate(m_active, incoming_snapshot) if piece_mode else None
             incoming_forecast = None
             incoming_forecast_error = False
             if any(flow_job_is_blocked(r) for _, r in m_active.iterrows()):
@@ -12992,9 +13264,8 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                         can_start = False  # Batch Start must use the reviewed selection in its control panel.
                     else:
                         can_start = False
-                        if is_step_waiting and not flow_job_is_blocked(step_row) and not machine_any_running and not machine_has_paused and not next_available_start_found:
+                        if is_step_waiting and target_id == piece_start_allowed_id:
                             can_start = True
-                            next_available_start_found = True
 
                     if is_step_hold:
                         header_box_class = "op-job-header op-job-header-hold"
@@ -13240,12 +13511,15 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                             st.error("สถานะหรือ Step เปลี่ยนแล้ว ระบบยังไม่ Start กรุณารีเฟรชตรวจใหม่")
                                             st.stop()
                                         if "Batch" not in run_mode:
-                                            fresh_machine_queue = fresh_start_jobs[fresh_start_jobs["เลือกเครื่องจักร"].eq(selected_m)].copy()
-                                            fresh_machine_queue["_sort_key"] = fresh_machine_queue.apply(get_production_queue_sort_key, axis=1)
-                                            fresh_machine_queue = fresh_machine_queue.sort_values("_sort_key")
-                                            fresh_pending_queue = fresh_machine_queue[fresh_machine_queue["สถานะงาน"].astype(str).str.contains("รอคิว|พักงาน", regex=True, na=False)]
-                                            if fresh_pending_queue.empty or safe_int(fresh_pending_queue.iloc[0]["ID"]) != target_id:
-                                                st.error("ลำดับคิวเปลี่ยนแล้ว กรุณาตรวจใหม่ก่อน Start")
+                                            try:
+                                                latest_start_candidate = shop_piece_fresh_start_candidate(fresh_start_jobs, selected_m)
+                                            except Exception:
+                                                st.session_state.pop("pending_shop_start_confirmation", None)
+                                                st.error("ยังตรวจคิวล่าสุดไม่ครบ ระบบยังไม่ Start กรุณารีเฟรชตรวจใหม่")
+                                                st.stop()
+                                            if latest_start_candidate != target_id:
+                                                st.session_state.pop("pending_shop_start_confirmation", None)
+                                                st.error("คิวที่พร้อมเริ่มเปลี่ยนแล้ว กรุณารีเฟรชและเลือก Start ใหม่")
                                                 st.stop()
                                         live_blocker = get_other_running_job(selected_m, target_id)
                                         if live_blocker:
@@ -13973,6 +14247,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
 
             if dashboard_tool == "create":
                 render_unified_production_creation(templates)
+                render_tpc_excel_import()
 
 
         if dashboard_tool == "overview" and not df_db.empty:
