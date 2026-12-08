@@ -8827,6 +8827,7 @@ def render_department_operator_mode(training=False):
           <div style="margin-top:8px;"><b>🏢 แผนก:</b> {department_label} | <b>🧰 ประเภทงาน:</b> {html.escape(safe_str(queue_task.get('work_type'), '-'))}</div>
           <div><b>📌 แผน:</b> {html.escape(safe_str(queue_task.get('plan_code'), '-'))} | <b>📄 Drawing:</b> {html.escape(safe_str(queue_task.get('drawing_name'), '-'))}</div>
           <div><b>🗓️ เริ่มตามคิวปัจจุบัน:</b> {planned_text} | <b>🏁 จบตามคิวปัจจุบัน:</b> {due_text}</div>
+          {'<div style="margin-top:6px;color:#16a34a;font-weight:bold;">📥 รับกลับจากจ้างภายนอก — พร้อมตรวจ QC</div>' if queue_task.get('department') == 'QC' and 'รับกลับจากจ้างภายนอก |' in safe_str(queue_task.get('details'), '') else ''}
           <div style="margin-top:6px;"><b>📝 รายละเอียด:</b> {html.escape(safe_str(queue_task.get('details'), '-'))}</div>
           {ng_detail_html}
           <div style="margin-top:9px;font-weight:800;color:{'#047857' if is_current else '#64748B'};">{lock_text}</div>
@@ -8948,6 +8949,130 @@ def render_outsource_quick_filters(jobs, prefix, selection_key=None):
     return filtered
 
 
+def external_order_command(action, data=None):
+    """Explicit server-only actions; no REST fallback or automatic write retry."""
+    if st.session_state.get("user_role") != "admin":
+        raise ValueError("เฉพาะผู้ดูแลที่ส่งจ้างหรือรับงานกลับได้")
+    response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+
+        "/rest/v1/rpc/tpc_external_order_command", headers=flow_api_headers(write=True),
+        json={"p_action": action, "p_data": data or {}}, timeout=25)
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+    if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
+        if response.status_code == 404:
+            raise ValueError("กรุณารัน TPC_External_Production_QC_Setup.sql ก่อนใช้การส่งจ้างทั้ง Drawing / รับกลับเข้า QC")
+        raise ValueError((result.get("message") if isinstance(result, dict) else None)
+                         or "ยังไม่ยืนยันผล กรุณาโหลดข้อมูลล่าสุดก่อนทำรายการซ้ำ")
+    return result
+
+
+def render_external_send_form(selected_row):
+    job_id = safe_int(selected_row.get("ID"))
+    request = {"job_id": job_id, "plan_code": safe_str(selected_row.get("แผนงาน")),
+               "drawing_name": safe_str(selected_row.get("ชื่อ Drawing."))}
+    key = "external_send_preview_" + str(job_id)
+    st.info(f"แผน **{request['plan_code']}** | Drawing **{request['drawing_name']}** — ส่งจ้างทุก Process ผลิตที่เหลือ โดยคง QC ไว้")
+    if st.button("🔎 ตรวจทุก Process ก่อนส่งจ้าง", key="external_preview_"+str(job_id)):
+        try:
+            st.session_state[key] = external_order_command("preview", request)
+        except (ValueError, requests.RequestException) as exc:
+            st.session_state.pop(key, None)
+            st.error("ตรวจรายการไม่สำเร็จ: "+str(exc))
+    preview = st.session_state.get(key)
+    if not preview:
+        st.caption("กดตรวจรายการก่อน ระบบจะแสดงทุกเครื่องที่นำออกจากคิว โดยยังไม่บันทึก")
+        return
+    st.dataframe(pd.DataFrame([{"ID": j.get("id"), "ขั้นตอน": j.get("step_name"),
+        "เครื่องจักร": j.get("machine_name"), "สถานะปัจจุบัน": j.get("status")}
+        for j in preview.get("jobs", [])]), hide_index=True, use_container_width=True)
+    st.caption(f"ส่งจ้าง {preview['process_count']} Process • จำนวน {preview['qty']} ชิ้น • งานที่ทำเสร็จแล้วเก็บเดิม • รับกลับครบแล้วจึงส่ง QC")
+    now = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
+    with st.form(f"external_send_{job_id}_{preview['digest']}"):
+        vendor = st.text_input("ผู้รับจ้าง / บริษัทภายนอก *")
+        a, b = st.columns(2)
+        day = a.date_input("วันที่ส่งออก", now.date(), format="DD/MM/YYYY")
+        clock = b.time_input("เวลาส่งออก", now.time())
+        note = st.text_area("หมายเหตุ / ขอบเขตงานที่ส่งจ้าง")
+        confirm = st.checkbox("ยืนยันส่งจ้างทุก Process ผลิตที่เหลือของ Drawing นี้ ไม่กลับเข้าคิวเครื่องภายใน และรับกลับเข้า QC")
+        submit = st.form_submit_button("🟣 ยืนยันส่งจ้างทั้ง Drawing", type="primary", use_container_width=True)
+    if submit:
+        if not vendor.strip() or not confirm:
+            st.warning("กรุณาระบุผู้รับจ้างและติ๊กยืนยันส่งจ้างทั้ง Drawing")
+            return
+        try:
+            result = external_order_command("send", {**request, "expected_digest": preview["digest"],
+                "vendor": vendor.strip(), "sent_at": datetime.combine(day, clock).isoformat(), "note": note.strip(),
+                "actor": safe_str(st.session_state.get("username"), "admin")})
+        except (ValueError, requests.RequestException) as exc:
+            st.session_state.pop(key, None)
+            st.error("ยังไม่ยืนยันการส่งจ้าง: "+str(exc)+" • กรุณาตรวจข้อมูลล่าสุดก่อนลองซ้ำ")
+            return
+        st.session_state.pop(key, None)
+        st.session_state.pop("external_pending_orders", None)
+        clear_shop_work_caches()
+        st.session_state["dashboard_outsource_sent_receipt"] = (
+            f"แผน {request['plan_code']} | Drawing {request['drawing_name']} | "
+            f"{result['process_count']} Process | ผู้รับจ้าง {vendor.strip()} • รอรับกลับก่อนส่ง QC")
+        st.rerun()
+
+
+def render_external_receiving():
+    st.caption("เมื่อของมาถึงครบจำนวน ให้ยืนยันรับกลับ งานจึงขึ้นคิว QC รอรับงาน ไม่ผ่าน QC อัตโนมัติ")
+    if st.button("🔄 โหลด / อัปเดตรายการรอรับกลับ", key="external_pending_load"):
+        try:
+            st.session_state["external_pending_orders"] = external_order_command("pending")["orders"]
+        except (ValueError, requests.RequestException) as exc:
+            st.error("โหลดรายการไม่ได้: "+str(exc))
+    notice = st.session_state.pop("external_receipt_notice", None)
+    if notice:
+        st.success(notice)
+    orders = st.session_state.get("external_pending_orders")
+    if orders is None:
+        st.info("กดโหลดรายการรอรับกลับก่อนเลือก Drawing")
+        return
+    if not orders:
+        st.info("ไม่มีรายการรอรับกลับที่ส่งจ้างด้วยระบบทั้ง Drawing")
+        return
+    by_id = {o["id"]: o for o in orders}
+    if st.session_state.get("external_receive_selected") not in by_id:
+        st.session_state.pop("external_receive_selected", None)
+    selected = st.selectbox("Drawing ที่รับกลับจากผู้รับจ้าง", list(by_id), index=None,
+        format_func=lambda oid: f"แผน {by_id[oid]['plan_code']} | {by_id[oid]['drawing_name']} | {by_id[oid]['vendor']} | {by_id[oid]['qty']} ชิ้น",
+        key="external_receive_selected")
+    if selected is None:
+        return
+    order = by_id[selected]
+    st.info(f"ผู้รับจ้าง **{order['vendor']}** | ส่งออก **{order['sent_at']}** | จำนวนที่ต้องรับครบ **{order['qty']} ชิ้น**")
+    now = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
+    with st.form("external_receive_"+selected):
+        a, b = st.columns(2)
+        day = a.date_input("วันที่รับกลับ", now.date(), format="DD/MM/YYYY")
+        clock = b.time_input("เวลารับกลับ", now.time())
+        qty = st.number_input("จำนวนที่รับกลับจริง (ชิ้น)", min_value=1, value=int(order["qty"]), step=1)
+        note = st.text_area("หมายเหตุรับกลับ / เอกสารส่งมอบ")
+        confirm = st.checkbox("ยืนยันได้รับของครบจำนวนและพร้อมส่งให้ QC ตรวจ")
+        submit = st.form_submit_button("📥 รับงานกลับ → ส่งตรวจ QC", type="primary", use_container_width=True)
+    if submit:
+        if not confirm or qty != int(order["qty"]):
+            st.warning("ต้องรับกลับครบจำนวนและยืนยันความพร้อมก่อนส่ง QC รอบนี้ยังไม่รองรับรับบางส่วน")
+            return
+        try:
+            preview = external_order_command("receive_preview", {"order_id": selected})
+            external_order_command("receive", {"order_id": selected, "expected_digest": preview["digest"],
+                "received_at": datetime.combine(day, clock).isoformat(), "received_qty": int(qty), "note": note.strip(),
+                "actor": safe_str(st.session_state.get("username"), "admin")})
+        except (ValueError, requests.RequestException) as exc:
+            st.error("ยังไม่ยืนยันรับกลับ: "+str(exc)+" • กรุณาโหลดรายการใหม่ก่อนลองซ้ำ")
+            return
+        st.session_state["external_pending_orders"] = [o for o in orders if o["id"] != selected]
+        st.session_state["external_receipt_notice"] = (
+            f"รับกลับ Drawing {order['drawing_name']} ครบ {qty} ชิ้นแล้ว ส่งเข้าคิว QC รอรับงาน พร้อมชื่อผู้รับจ้างและเวลารับกลับ")
+        clear_shop_work_caches()
+        st.rerun()
+
+
 def render_outsource_management(df_all):
     """แผงตัดงานออกจากระบบผลิตภายในและเก็บสถิติจ้างภายนอกสำหรับ Admin"""
     active_statuses = ["🟧 รอคิวผลิต", "🟦 กำลังผลิต", "🟨 พักงาน (รอวัสดุ)"]
@@ -8960,8 +9085,8 @@ def render_outsource_management(df_all):
         f"🟣 ตัดงานจ้างภายนอก — สะสม {len(outsourced_jobs)} รายการ",
         expanded=False
     ):
-        st.caption("สิทธิ์ผู้บริหาร/วางแผนเท่านั้น — เมื่อตัดส่งจ้างแล้ว งานจะออกจากคิวและการคำนวณภายในแบบถาวร เก็บไว้เป็นข้อมูลสถิติเท่านั้น")
-        send_tab, receive_tab = st.tabs(["📤 ตัดส่งจ้างภายนอก", f"📊 สถิติงานจ้างภายนอก ({len(outsourced_jobs)})"])
+        st.caption("ส่งจ้างทุก Process ผลิตที่เหลือของ Drawing — เก็บประวัติงานภายในเดิม และรับงานกลับครบจำนวนเพื่อส่งตรวจ QC")
+        send_tab, receiving_tab, receive_tab = st.tabs(["📤 ส่งจ้างทั้ง Drawing", "📥 รับกลับ → QC", f"📊 สถิติงานจ้างภายนอก ({len(outsourced_jobs)})"])
 
         with send_tab:
             sent_receipt = st.session_state.get("dashboard_outsource_sent_receipt")
@@ -9004,67 +9129,10 @@ def render_outsource_management(df_all):
                         st.info("กรุณาเลือกคิว/Step ที่ต้องการส่งจ้างจากรายการด้านบน")
                     else:
                         selected_row = outsource_rows[selected_outsource_id]
-                        outsource_progress = normalize_step_progress(
-                            selected_row.get("ติดตาม Step"), selected_row.get("ขั้นตอน (Step)"),
-                            selected_row.get("สถานะงาน"), selected_row.get("เริ่มจริง"), selected_row.get("เสร็จจริง")
-                        )
-                        outsource_index = safe_int(outsource_progress.get("current_index"), 0)
-                        outsource_steps = outsource_progress.get("steps", [])
-                        outsource_step = outsource_steps[outsource_index] if outsource_steps and outsource_index < len(outsource_steps) else {}
-                        current_step_name = safe_str(
-                            outsource_step.get("name"), safe_str(selected_row.get("ขั้นตอน (Step)"), "-")
-                        )
-                        st.info(
-                            f"เครื่อง **{safe_str(selected_row.get('เลือกเครื่องจักร'), '-')}** | "
-                            f"แผน **{safe_str(selected_row.get('แผนงาน'), '-')}** | "
-                            f"Drawing **{safe_str(selected_row.get('ชื่อ Drawing.'), '-')}** | "
-                            f"Step **{current_step_name}**"
-                        )
-                        default_sent = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
-                        with st.form(f"dashboard_send_outsource_form_{selected_outsource_id}"):
-                            vendor_input = st.text_input("ผู้รับจ้าง / บริษัทภายนอก *")
-                            os1, os2 = st.columns(2)
-                            sent_date = os1.date_input("วันที่ส่งออก", default_sent.date(), format="DD/MM/YYYY")
-                            sent_time = os2.time_input("เวลาส่งออก", default_sent.time())
-                            outsource_note = st.text_area("หมายเหตุ / ขอบเขตงานที่ส่งจ้าง")
-                            outsource_confirm = st.checkbox("ยืนยันตัด Step นี้ออกจากระบบผลิตภายในแบบถาวรและส่งจ้างภายนอก")
-                            outsource_submit = st.form_submit_button("🟣 ยืนยันตัดส่งจ้างภายนอก", type="primary", use_container_width=True)
-                        if outsource_submit:
-                            sent_at = datetime.combine(sent_date, sent_time)
-                            if not vendor_input.strip():
-                                st.warning("กรุณาระบุผู้รับจ้างหรือบริษัทภายนอก")
-                            elif not outsource_confirm:
-                                st.warning("กรุณาติ๊กยืนยันการตัดงานออกจากระบบผลิตภายใน")
-                            else:
-                                if outsource_step.get("started_at"):
-                                    outsource_step["pending_pause_started_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")
-                                outsource_step["outsource_vendor"] = vendor_input.strip()
-                                outsource_step["outsource_sent_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")
-                                outsource_step.pop("outsource_due_at", None)
-                                outsource_step["outsource_note"] = outsource_note.strip() or None
-                                outsource_step.pop("outsource_received_at", None)
-                                payload = {
-                                    "status": "🟣 ส่งจ้างภายนอก", "actual_finish": None,
-                                    "hold_started_at": None, "step_progress": outsource_progress
-                                }
-                                if update_supabase_job(selected_outsource_id, payload):
-                                    log_job_event(
-                                        selected_outsource_id, safe_str(selected_row.get("แผนงาน"), "-"),
-                                        safe_str(selected_row.get("ชื่อ Drawing."), "-"),
-                                        safe_str(selected_row.get("เลือกเครื่องจักร"), "-"), "Send Outsource",
-                                        outsource_index + 1, current_step_name,
-                                        reason=f"ตัดส่งจ้างภายนอก: {vendor_input.strip()}",
-                                        note=f"วันที่ส่ง {sent_at.strftime('%d/%m/%Y %H:%M')}" + (f" | {outsource_note.strip()}" if outsource_note.strip() else "")
-                                    )
-                                    st.session_state["dashboard_outsource_sent_receipt"] = (
-                                        f"แผน {safe_str(selected_row.get('แผนงาน'), '-')} | "
-                                        f"Drawing {safe_str(selected_row.get('ชื่อ Drawing.'), '-')} | "
-                                        f"Step {current_step_name} | ผู้รับจ้าง {vendor_input.strip()}"
-                                    )
-                                    st.toast("ตัดงานออกจากระบบผลิตภายในและบันทึกสถิติแล้ว", icon="🟣")
-                                    st.rerun()
-                                else:
-                                    st.error("บันทึกส่งจ้างภายนอกไม่สำเร็จ")
+                        render_external_send_form(selected_row)
+
+        with receiving_tab:
+            render_external_receiving()
 
         with receive_tab:
             if outsourced_jobs.empty:
@@ -9084,10 +9152,10 @@ def render_outsource_management(df_all):
                         step_index = safe_int(progress.get("current_index"), 0)
                         steps = progress.get("steps", [])
                         step_item = steps[step_index] if steps and step_index < len(steps) else {}
-                        sent_at = parse_flexible_datetime(step_item.get("outsource_sent_at"))
+                        sent_at = parse_flexible_datetime(step_item.get("outsource_sent_at") or progress.get("outsource_sent_at"))
                         sent_text = sent_at.strftime("%d/%m/%Y %H:%M") if sent_at is not None and pd.notna(sent_at) else "-"
-                        vendor = safe_str(step_item.get("outsource_vendor"), "ไม่ระบุผู้รับจ้าง")
-                        note = safe_str(step_item.get("outsource_note"), "-")
+                        vendor = safe_str(step_item.get("outsource_vendor"), safe_str(progress.get("outsource_vendor"), "ไม่ระบุผู้รับจ้าง"))
+                        note = safe_str(step_item.get("outsource_note"), safe_str(progress.get("outsource_note"), "-"))
                         st.info(
                             f"เครื่อง **{safe_str(outsource_row.get('เลือกเครื่องจักร'), '-')}** | "
                             f"แผน **{safe_str(outsource_row.get('แผนงาน'), '-')}** | "
