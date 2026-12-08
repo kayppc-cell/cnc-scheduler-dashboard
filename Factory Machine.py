@@ -9023,6 +9023,7 @@ def render_external_send_form(selected_row):
         st.session_state.pop(key, None)
         st.session_state.pop("external_pending_orders", None)
         clear_shop_work_caches()
+        st.session_state["external_send_timing_warnings"] = result.get("timing_warnings") or []
         st.session_state["dashboard_outsource_sent_receipt"] = (
             f"แผน {request['plan_code']} | Drawing {request['drawing_name']} | "
             f"{result['process_count']} Process | ผู้รับจ้าง {vendor.strip()} • รอรับกลับก่อนส่ง QC")
@@ -9103,10 +9104,21 @@ def render_outsource_management(df_all):
             sent_receipt = st.session_state.get("dashboard_outsource_sent_receipt")
             if sent_receipt:
                 st.success("บันทึกส่งจ้างภายนอกสำเร็จ: " + sent_receipt)
+                timing_warnings = st.session_state.get("external_send_timing_warnings") or []
+                if timing_warnings:
+                    st.warning("บันทึกตามวันที่ส่งจริงแล้ว แต่พบประวัติเดิมที่อยู่หลังวันที่ส่ง "
+                               f"{len(timing_warnings)} จุด • เก็บเวลาเดิมไว้ และบันทึกข้อขัดแย้งในประวัติส่งจ้างแล้ว")
+                    st.dataframe(pd.DataFrame([{
+                        "ID งาน / Step": w.get("job_id") or w.get("step_id"),
+                        "ส่วนข้อมูล": {"job": "งานเครื่อง", "job_step": "ขั้นตอนในเครื่อง", "route_step": "เส้นทางผลิต"}.get(w.get("source"), "ประวัติเดิม"),
+                        "ช่องเวลา": {"actual_start": "เริ่มงานจริง", "hold_started_at": "เริ่มพักจริง", "started_at": "เริ่มขั้นตอน", "finished_at": "จบขั้นตอน", "pending_pause_started_at": "พักขั้นตอน"}.get(w.get("field"), "เวลาเดิม"),
+                        "เวลาเดิม": w.get("recorded_at"), "เวลาส่งจริง": w.get("sent_at")
+                    } for w in timing_warnings]), hide_index=True, use_container_width=True)
                 st.button("✓ ยืนยันส่งจ้างแล้ว", type="secondary", disabled=True,
                           use_container_width=True, key="dashboard_outsource_sent_indicator")
                 if not eligible_jobs.empty and st.button("📤 ส่งจ้างรายการถัดไป", key="dashboard_outsource_next"):
                     st.session_state.pop("dashboard_outsource_sent_receipt", None)
+                    st.session_state.pop("external_send_timing_warnings", None)
                     st.session_state.pop("dashboard_outsource_job_select", None)
                     st.rerun()
             elif eligible_jobs.empty:
