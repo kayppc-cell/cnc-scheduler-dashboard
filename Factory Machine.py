@@ -1268,10 +1268,21 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
             finished = first_valid_datetime(row.get("เสร็จจริง"))
             if finished is not None:
                 completed[key] = finished
-    def sort_key(key):
-        row = rows[key]
+    # Immutable inputs: parse queue keys and predecessor IDs once per calculation.
+    queue_keys = {}
+    for key, row in rows.items():
         order = get_production_queue_sort_key(row)
-        return (order[0], row["_flow_input"]) if preserve_input_order else order
+        queue_keys[key] = (order[0], row["_flow_input"]) if preserve_input_order else order
+    predecessors = {key: flow_previous_job_id(row) for key, row in rows.items()}
+    label_completion = {}
+    if isinstance(snapshot, pd.DataFrame) and not snapshot.empty:
+        for record in snapshot.to_dict("records"):
+            rid = safe_int(record.get("ID"))
+            if rid not in label_completion:
+                label_completion[rid] = ("เสร็จสิ้น" in safe_str(record.get("สถานะงาน"))
+                    and first_valid_datetime(record.get("เสร็จจริง")) is not None)
+    def sort_key(key):
+        return queue_keys[key]
     machines = {}
     for key in sorted(rows, key=sort_key):
         machines.setdefault(safe_str(rows[key].get("เลือกเครื่องจักร")), []).append(key)
@@ -1283,8 +1294,8 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
     done, available, machine_available = {}, dict(completed), {}
     pending = set(rows)
     while pending:
-        route_eligible = [key for key in pending if not flow_previous_job_id(rows[key])
-                          or flow_previous_job_id(rows[key]) in available]
+        route_eligible = [key for key in pending if not predecessors[key]
+                          or predecessors[key] in available]
         eligible = [key for key in route_eligible if key not in prior_machine or prior_machine[key] not in pending]
         if not eligible:
             # A machine queue swap may oppose route order. Keep route order safe and
@@ -1294,7 +1305,7 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
             for key in pending:
                 row = rows[key].copy()
                 row["_chain_start"], row["_chain_finish"] = None, None
-                row["Process"] = flow_process_label(row) + " · รอตรวจข้อมูลขั้นก่อนหน้า"
+                row["Process"] = flow_process_label(row, label_completion) + " · รอตรวจข้อมูลขั้นก่อนหน้า"
                 done[key] = row
             break
         key = min(eligible, key=sort_key)
@@ -1307,7 +1318,7 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
         else:
             ready = first_valid_datetime(row.get("วัน-เวลาขึ้นงาน"))
             start = machine_available.get(machine) or ready or now
-            previous = flow_previous_job_id(row)
+            previous = predecessors[key]
             if previous:
                 start = max(start, available[previous])
             not_before = production_not_before(row)
@@ -1319,7 +1330,7 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
             start = get_next_valid_work_time(start)
             _, finish = add_work_time_with_shift(start, get_planned_minutes(row)/60)
         row["_chain_start"], row["_chain_finish"] = start, finish
-        row["Process"] = flow_process_label(row)
+        row["Process"] = flow_process_label(row, label_completion)
         done[key] = row
         free = max(finish, now) if live and finish is not None else finish
         if free is not None:
