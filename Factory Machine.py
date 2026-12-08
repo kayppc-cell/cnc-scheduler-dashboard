@@ -4431,6 +4431,63 @@ def recovery_prepare_snapshot(jobs, now):
     return source
 
 
+def recovery_job_display(row):
+    return (f"แผน {safe_str(row.get('แผนงาน'), 'ไม่ระบุ')} | Drawing {safe_str(row.get('ชื่อ Drawing.'), 'ไม่ระบุ')}"
+            f" | Process {safe_str(row.get('ขั้นตอน (Step)'), 'ไม่ระบุ')}")
+
+
+def recovery_waiting_positions(chain):
+    """Positions in the actual simulated waiting schedule, not job IDs or Process order."""
+    waiting = [row for row in chain.to_dict("records") if "รอคิว" in safe_str(row.get("สถานะงาน"))]
+    valid = [row for row in waiting if first_valid_datetime(row.get("_chain_start")) is not None]
+    valid.sort(key=lambda row: (safe_str(row.get("เลือกเครื่องจักร")), first_valid_datetime(row.get("_chain_start")), safe_int(row.get("ID"))))
+    counts, positions = {}, {}
+    for row in valid:
+        machine = safe_str(row.get("เลือกเครื่องจักร"))
+        counts[machine] = counts.get(machine, 0) + 1
+        positions[safe_int(row["ID"])] = counts[machine]
+    return positions
+
+
+def recovery_option_job_details(action, job_id, target, affected, records, before_rows, after,
+                                before_positions, external_return=None):
+    original = records[job_id]
+    primary = recovery_job_display(original)
+    machine = safe_str(original.get("เลือกเครื่องจักร"))
+    if action == "swap":
+        secondary = recovery_job_display(records[target])
+        title = f"สลับ {primary} ↔ {secondary} บน {machine}"
+        method = "สลับคิวบน " + machine
+    elif action == "move":
+        secondary = safe_str(target)
+        title = f"ย้าย {primary} จาก {machine} ไป {secondary}"
+        method = "ย้ายเครื่อง"
+    else:
+        primary = f"แผน {safe_str(original.get('แผนงาน'))} | Drawing {safe_str(original.get('ชื่อ Drawing.'))} | ทุก Process ผลิตที่เหลือ"
+        secondary = "รับกลับ " + format_tpc_report_datetime(external_return)
+        title = f"ส่งจ้าง {primary} — {secondary}"
+        method = "ส่งจ้างทั้ง Drawing"
+    after_rows = {safe_int(row["ID"]): row for row in after.to_dict("records")}
+    after_positions = recovery_waiting_positions(after)
+    rows = []
+    for rid in affected:
+        row = records[rid]
+        old, new = before_rows.get(rid, {}), after_rows.get(rid, {})
+        rows.append({"รายการ": "งานที่สลับด้วย" if action == "swap" and rid != job_id else "งานที่เลือก" if action != "external" else "Process ที่ส่งจ้าง",
+                     "แผนงาน": safe_str(row.get("แผนงาน")), "Drawing": safe_str(row.get("ชื่อ Drawing.")),
+                     "Process": safe_str(row.get("ขั้นตอน (Step)")),
+                     "เครื่องก่อน": safe_str(row.get("เลือกเครื่องจักร")),
+                     "เครื่องหลัง": "จ้างภายนอก" if action == "external" else safe_str(new.get("เลือกเครื่องจักร"), "ยังคำนวณไม่ได้"),
+                     "คิวรอก่อน": str(before_positions.get(rid, "ยังคำนวณไม่ได้")),
+                     "คิวรอหลัง": "ออกจากคิวภายใน" if action == "external" else str(after_positions.get(rid, "ยังคำนวณไม่ได้")),
+                     "คาดเริ่มก่อน": first_valid_datetime(old.get("_chain_start")),
+                     "คาดเริ่มหลัง": first_valid_datetime(new.get("_chain_start")),
+                     "คาดจบก่อน": first_valid_datetime(old.get("_chain_finish")),
+                     "คาดจบหลัง": first_valid_datetime(new.get("_chain_finish")),
+                     "รหัสอ้างอิงงาน": rid})
+    return {"title": title, "method": method, "primary": primary, "secondary": secondary, "jobs": rows}
+
+
 def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time_factor=1.0,
                      extra_setup=0.0, external_return=None, chosen_job=0,
                      scenario_limit=40, budget_seconds=12.0):
@@ -4469,6 +4526,7 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
             quality_issues.append({"ID": safe_int(row["ID"]), "แผนงาน": safe_str(row.get("แผนงาน")), "ข้อมูลต้องตรวจสอบ": issue})
     uncertain_plans = external_existing | {item["แผนงาน"] for item in quality_issues}
     forecast = {safe_int(row["ID"]): row for row in before.to_dict("records")}
+    before_positions = recovery_waiting_positions(before)
     priorities, paths = [], {}
     for plan, finish in old_finishes.items():
         entries = [row for row in forecast.values() if safe_str(row.get("แผนงาน")) == plan]
@@ -4552,6 +4610,7 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
     seen = set()
     tried = 0
     impacts_by_option = {}
+    jobs_by_option = {}
     for action, job_id, target in requests_to_try:
         if tried >= scenario_limit or tpc_auth_time.perf_counter()-started >= budget_seconds:
             limited = True
@@ -4605,7 +4664,7 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
             scenario.loc[scenario["ID"].isin(affected), "สถานะงาน"] = "🟪 จ้างภายนอก (จำลองเท่านั้น)"
             extra_finish[plan] = external_return
             label = f"ส่งจ้าง Drawing {safe_str(row.get('ชื่อ Drawing.'))} ทั้ง {len(affected)} Process ที่เหลือ"
-            assumption = "สมมติรับกลับครบพร้อมส่งตรวจ QC " + external_return.strftime("%d/%m/%Y %H:%M") + "; ยังไม่รวมเวลาตรวจ QC/ส่งมอบหรือค่าใช้จ่าย และไม่ลบงานจริง"
+            assumption = "สมมติรับกลับครบพร้อมส่งตรวจ QC " + format_tpc_report_datetime(external_return) + "; ยังไม่รวมเวลาตรวจ QC/ส่งมอบหรือค่าใช้จ่าย และไม่ลบงานจริง"
         tried += 1
         after = recovery_forecast(scenario, now)
         new_finishes = rescue_plan_finishes(after)
@@ -4640,11 +4699,13 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
                           "สมมติฐาน / สิ่งที่ต้องตรวจ": assumption,
                           "_rank": (not verified, gain is None or gain <= 0, bool(new_late), bool(unknown), len(worse), -(gain or 0))})
         impacts_by_option[label] = details
+        jobs_by_option[label] = recovery_option_job_details(action, job_id, target, affected, records, forecast,
+                                                          after, before_positions, external_return)
     proposals.sort(key=lambda item: item["_rank"])
     for item in proposals:
         item.pop("_rank")
     return {"priorities": priorities, "workloads": workloads, "candidates": candidate_rows,
-            "options": proposals, "impacts": impacts_by_option, "skipped": list(dict.fromkeys(skipped)),
+            "options": proposals, "impacts": impacts_by_option, "option_jobs": jobs_by_option, "skipped": list(dict.fromkeys(skipped)),
             "eligible_count": len(eligible), "scenario_count": tried, "quality_issues": quality_issues,
             "limited": limited, "as_of": now.strftime("%d/%m/%Y %H:%M:%S"),
             "seconds": round(tpc_auth_time.perf_counter()-started, 2)}
@@ -4666,7 +4727,7 @@ def render_plan_recovery_center(jobs, masters, summary):
         now = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
         with st.form("recovery_analysis_form"):
             plans = st.multiselect("แผนที่ต้องการช่วย (ครั้งละไม่เกิน 3 แผน)", options, default=options[:3],
-                                   format_func=lambda plan: plan + " | กำหนด " + (due[plan].strftime("%d/%m/%Y %H:%M") if due.get(plan) else "ยังไม่ระบุ"))
+                                   format_func=lambda plan: plan + " | กำหนด " + (format_tpc_report_datetime(due[plan]) if due.get(plan) else "ยังไม่ระบุ"))
             count = st.selectbox("จำนวนคิวที่จะหยิบมาทดลองอัตโนมัติ", [3, 5, 8], index=1)
             job_options = [0] + [safe_int(row["ID"]) for row in jobs.to_dict("records") if safe_str(row.get("แผนงาน")) in options and recovery_unstarted_job(row)]
             labels = {safe_int(row["ID"]): f"{row.get('แผนงาน')} | {row.get('ชื่อ Drawing.')} | {row.get('เลือกเครื่องจักร')} | ID {safe_int(row['ID'])}" for row in jobs.to_dict("records")}
@@ -4682,7 +4743,7 @@ def render_plan_recovery_center(jobs, masters, summary):
             submitted = st.form_submit_button("🔎 วิเคราะห์และจัดอันดับทางเลือก", type="primary", use_container_width=True)
         settings = (plans, count, chosen, factor, setup, external, str(return_day), str(return_time))
         # Compute the signature only after explicitly opening this admin tool.
-        signature = hashlib.sha256((jobs.to_json(date_format="iso", default_handler=str) + masters.to_json(date_format="iso", default_handler=str)
+        signature = hashlib.sha256(("recovery_job_details_v2|" + jobs.to_json(date_format="iso", default_handler=str) + masters.to_json(date_format="iso", default_handler=str)
                                     + repr(calendar_changes()) + repr(settings)).encode()).hexdigest()
         if submitted:
             try:
@@ -4700,16 +4761,16 @@ def render_plan_recovery_center(jobs, masters, summary):
             st.warning("ข้อมูลคิว กะ หรือเงื่อนไขเปลี่ยนแล้ว กดวิเคราะห์ใหม่ก่อนใช้ผลนี้")
             return
         result = saved["result"]
-        st.caption(f"ฐานจำลอง ณ {result['as_of']} • คำนวณ {result['scenario_count']} ทางเลือกใน {result['seconds']:.2f} วินาที • ไม่มีการเขียนฐานข้อมูล")
+        st.caption(f"ฐานจำลอง ณ {format_tpc_report_datetime(result['as_of'])} • คำนวณ {result['scenario_count']} ทางเลือกใน {result['seconds']:.2f} วินาที • ไม่มีการเขียนฐานข้อมูล")
         st.markdown("**1. แผนที่ควรตรวจตามกำหนด Production**")
-        st.dataframe(pd.DataFrame(result["priorities"]), hide_index=True, use_container_width=True)
+        st.dataframe(format_tpc_report_table(pd.DataFrame(result["priorities"])), hide_index=True, use_container_width=True)
         if result["quality_issues"]:
             st.warning("พบสถานะกับเวลาไม่สอดคล้องกัน ต้องตรวจข้อมูลก่อนสรุปว่าแผนกู้ได้ทัน")
-            st.dataframe(pd.DataFrame(result["quality_issues"]), hide_index=True, use_container_width=True)
+            st.dataframe(format_tpc_report_table(pd.DataFrame(result["quality_issues"])), hide_index=True, use_container_width=True)
         st.markdown("**2. เครื่องที่มีภาระคิวรอมาก — ยังไม่ใช่การยืนยันสาเหตุคอขวด**")
-        st.dataframe(pd.DataFrame(result["workloads"]), hide_index=True, use_container_width=True)
+        st.dataframe(format_tpc_report_table(pd.DataFrame(result["workloads"])), hide_index=True, use_container_width=True)
         st.markdown("**3. คิวที่หยิบมาทดลอง**")
-        st.dataframe(pd.DataFrame(result["candidates"]), hide_index=True, use_container_width=True)
+        st.dataframe(format_tpc_report_table(pd.DataFrame(result["candidates"])), hide_index=True, use_container_width=True)
         st.markdown("**4. เปรียบเทียบทางเลือก (แต่ละแถวเป็นคนละสถานการณ์)**")
         st.caption("เรียงทางเลือกที่ช่วยวันจบแผนก่อน แล้วพิจารณาแผนอื่นที่หลุดกำหนดเพิ่ม ข้อมูลไม่ครบ และแผนอื่นที่ช้าลง ไม่ใช่คำตอบที่ดีที่สุดจากทุกคิวในโรงงาน")
         if result["options"]:
@@ -4717,13 +4778,26 @@ def render_plan_recovery_center(jobs, masters, summary):
                       and "ยังสรุปว่าทันไม่ได้" not in row["ผลต่อแผนหลัก"]]
             if useful:
                 first = useful[0]
-                st.markdown(f"**ทางเลือกแรกที่ควรตรวจ:** {first['ทางเลือก']} — แผน {first['แผนหลัก']} เร็วขึ้น {first['แผนหลักเร็วขึ้น (ชม.ปฏิทิน)']:,.2f} ชม.ปฏิทิน")
+                st.markdown(f"**ทางเลือกแรกที่ควรตรวจ:** {result['option_jobs'][first['ทางเลือก']]['title']} — แผน {first['แผนหลัก']} เร็วขึ้น {first['แผนหลักเร็วขึ้น (ชม.ปฏิทิน)']:,.2f} ชม.ปฏิทิน")
                 st.caption("แผนอื่นหลุดกำหนดเพิ่ม: " + first["แผนอื่นหลุดกำหนดเพิ่ม"] + " | แผนอื่นช้าลง: " + first["แผนอื่นช้าลง"])
             else:
                 st.warning("ยังไม่พบทางเลือกในชุดที่ทดลองซึ่งยืนยันข้อมูลได้และช่วยวันจบแผนให้เร็วขึ้น ลองเจาะจงคิวอื่นหรือตรวจข้อมูลหน้างานก่อน")
-            st.dataframe(pd.DataFrame(result["options"]), hide_index=True, use_container_width=True)
-            selected_option = st.selectbox("ดูผลกระทบรายแผนของทางเลือก", [row["ทางเลือก"] for row in result["options"]], key="recovery_impact_option")
-            st.dataframe(pd.DataFrame(result["impacts"][selected_option]), hide_index=True, use_container_width=True)
+            display_options = []
+            for number, option in enumerate(result["options"], 1):
+                info = result["option_jobs"][option["ทางเลือก"]]
+                display_options.append({"อันดับ": number, "วิธีปรับ": info["method"], "งานที่จะปรับ": info["primary"],
+                                        "สลับกับ / ปลายทาง": info["secondary"],
+                                        **{key: value for key, value in option.items() if key not in ("ทางเลือก", "ID งานที่เกี่ยวข้อง")}})
+            st.dataframe(format_tpc_report_table(pd.DataFrame(display_options)), hide_index=True, use_container_width=True)
+            numbers = {row["ทางเลือก"]: index for index, row in enumerate(result["options"], 1)}
+            selected_option = st.selectbox("เลือกทางเลือกเพื่อดูงานทั้งสองฝั่งและผลกระทบ", [row["ทางเลือก"] for row in result["options"]],
+                                           format_func=lambda key: f"{numbers[key]}. {result['option_jobs'][key]['title']}", key="recovery_impact_option")
+            selected_details = result["option_jobs"][selected_option]
+            st.info(selected_details["title"])
+            st.caption("ลำดับคิวรอนับเฉพาะงานรอบนเครื่องนั้น ไม่รวมงานกำลังผลิต/พักงาน ไม่ใช่เลข Process; แสดงลำดับจากผลจำลองหลังตรวจเส้นทางแล้ว หากติด Process ก่อนหน้า ลำดับอาจไม่ตรงตำแหน่งที่ลองสลับ")
+            st.dataframe(format_tpc_report_table(pd.DataFrame(selected_details["jobs"])), hide_index=True, use_container_width=True)
+            st.markdown("**ผลต่อวันจบแต่ละแผน**")
+            st.dataframe(format_tpc_report_table(pd.DataFrame(result["impacts"][selected_option])), hide_index=True, use_container_width=True)
         else:
             st.info("ยังไม่มีทางเลือกที่วิเคราะห์ได้ ลองเลือกคิวเองหรือตรวจ Process ที่มีประวัติเริ่มและข้อมูลไม่ครบ")
         if result["limited"]:
@@ -4747,6 +4821,90 @@ def build_project_graph_details_table(summary):
     return table.rename(columns={"สิ้นสุด Production": "กำหนดจบ Production", "เริ่มผลิต": "คาดว่าเริ่มผลิต", "จบผลิต": "คาดว่าจะจบผลิต"})
 
 
+def format_tpc_report_datetime(value):
+    """Readable report text only; keep the application's existing timezone/year convention."""
+    stamp = first_valid_datetime(value)
+    if stamp is None:
+        text = safe_str(value)
+        return "ยังไม่มีข้อมูล" if text in ("", "-", "NaT") else text
+    months = ("ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+              "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.")
+    return f"{stamp.day} {months[stamp.month-1]} {stamp.year} เวลา {stamp:%H:%M} น."
+
+
+def format_tpc_report_table(frame):
+    """Format a display copy. No string dates are fed back into the scheduler or saved."""
+    shown = frame.copy(deep=True)
+    dates = {"กำหนด Production": "กำหนดจบ Production", "คาดจบฐานจำลอง": "คาดจบตามคิวเดิม (ฐานจำลอง)",
+             "คาดจบก่อน": "คาดจบถ้าใช้คิวเดิม", "คาดจบหลัง": "คาดจบถ้าปรับตามทางเลือก",
+             "จบก่อน": "คาดจบถ้าใช้คิวเดิม", "จบหลัง": "คาดจบถ้าปรับตามทางเลือก",
+             "คาดเริ่มก่อน": "คาดเริ่มตามคิวเดิม", "คาดเริ่มหลัง": "คาดเริ่มหลังปรับ",
+             "คาดจบคิวเครื่อง": "คาดจบคิวเครื่อง", "เริ่มจริง": "เริ่มจริง"}
+    for column in dates:
+        if column in shown:
+            shown[column] = shown[column].map(format_tpc_report_datetime)
+    return shown.rename(columns={key: value for key, value in dates.items() if key in shown})
+
+
+def find_finished_jobs_without_finish(jobs):
+    """Read-only audit of completed production rows with missing/unreadable actual Finish."""
+    columns = ["รหัสอ้างอิงงาน", "แผนงาน", "Drawing", "Process", "เครื่องจักร", "สถานะ",
+               "เริ่มจริง", "Finish ที่บันทึก", "สิ่งที่ต้องตรวจ"]
+    if not isinstance(jobs, pd.DataFrame) or jobs.empty:
+        return pd.DataFrame(columns=columns)
+    status = jobs.get("สถานะงาน", jobs.get("status", pd.Series("", index=jobs.index))).map(safe_str)
+    completed = jobs.loc[status.str.contains("เสร็จสิ้น", regex=False, na=False)]
+    found = []
+    for row in completed.to_dict("records"):
+        finish = row.get("เสร็จจริง", row.get("actual_finish"))
+        if first_valid_datetime(finish) is not None:
+            continue
+        raw = safe_str(finish)
+        missing = raw in ("", "-", "NaT")
+        start = first_valid_datetime(row.get("เริ่มจริง", row.get("actual_start")))
+        found.append({"รหัสอ้างอิงงาน": safe_int(row.get("ID", row.get("id")), 0),
+                      "แผนงาน": safe_str(row.get("แผนงาน", row.get("plan_code"))),
+                      "Drawing": safe_str(row.get("ชื่อ Drawing.", row.get("drawing_name"))),
+                      "Process": safe_str(row.get("ขั้นตอน (Step)", row.get("step_name"))),
+                      "เครื่องจักร": safe_str(row.get("เลือกเครื่องจักร", row.get("machine_name"))),
+                      "สถานะ": safe_str(row.get("สถานะงาน", row.get("status"))),
+                      "เริ่มจริง": start.strftime("%d/%m/%Y %H:%M:%S") if start is not None else "ยังไม่มี Start",
+                      "Finish ที่บันทึก": "ไม่มี" if missing else raw,
+                      "สิ่งที่ต้องตรวจ": "สถานะเสร็จแล้ว แต่ยังไม่มี Finish จริง" if missing else "มีค่า Finish แต่ระบบอ่านวันเวลาไม่ได้"})
+    return pd.DataFrame(found, columns=columns)
+
+
+def render_missing_finish_filter(missing):
+    with st.expander(f"🔎 ค้นหางานเสร็จที่ไม่มีเวลา Finish — {len(missing):,} รายการ", expanded=False):
+        st.caption("ตรวจจากคิวทั้งหมดที่โหลดในรอบนี้ ก่อนตัวกรองกราฟ • 1 รายการคือ 1 คิว/Process ไม่ใช่จำนวน Drawing • ใช้ค้นหาเท่านั้น ไม่มีการเติมหรือแก้เวลาให้อัตโนมัติ")
+        if missing.empty:
+            st.success("ไม่พบงานสถานะเสร็จที่ขาดเวลา Finish ในข้อมูลที่โหลด")
+            return
+        plan_col, machine_col = st.columns(2)
+        plan = plan_col.selectbox("กรองเลขแผน", [None] + sorted(missing["แผนงาน"].unique().tolist()),
+                                  format_func=lambda value: "ทุกแผน" if value is None else value or "ไม่ระบุแผน", key="missing_finish_plan")
+        machine = machine_col.selectbox("กรองเครื่องจักร", [None] + sorted(missing["เครื่องจักร"].unique().tolist()),
+                                        format_func=lambda value: "ทุกเครื่อง" if value is None else value or "ไม่ระบุเครื่อง", key="missing_finish_machine")
+        search = st.text_input("ค้นหา Drawing / Process", key="missing_finish_search").strip()
+        shown = missing.copy()
+        if plan is not None:
+            shown = shown[shown["แผนงาน"].eq(plan)]
+        if machine is not None:
+            shown = shown[shown["เครื่องจักร"].eq(machine)]
+        if search:
+            shown = shown[(shown["Drawing"] + " " + shown["Process"]).str.contains(search, case=False, regex=False, na=False)]
+        st.caption(f"พบตามตัวกรอง {len(shown):,} จากทั้งหมด {len(missing):,} คิว/Process ที่ต้องตรวจ")
+        if shown.empty:
+            st.info("ไม่พบรายการตามตัวกรอง ลองเลือกทุกแผน / ทุกเครื่อง หรือล้างคำค้น")
+            return
+        # Put recognizable job information first; keep the immutable ID only as a reference.
+        shown = shown[[name for name in shown.columns if name != "รหัสอ้างอิงงาน"] + ["รหัสอ้างอิงงาน"]]
+        st.dataframe(format_tpc_report_table(shown), hide_index=True, use_container_width=True)
+        st.download_button("📥 ดาวน์โหลดรายการที่กรอง (CSV)", data=shown.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="TPC_Missing_Finish.csv", mime="text/csv", key="missing_finish_download")
+        st.info("ตรวจประวัติและยืนยันเวลาจบจริงจากหน้างานก่อนแก้ข้อมูล อย่าใช้วันจบคาดการณ์แทน Finish จริง")
+
+
 def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_only=False, precomputed_chain=None):
     if chart_only:
         read_only = True
@@ -4755,9 +4913,11 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
     tablet_view = device_mode == "tablet"
     if not chart_only:
         if isinstance(calc_df, pd.DataFrame) and not calc_df.empty:
-            bad_finish_count = sum("เสร็จสิ้น" in safe_str(row.get("สถานะงาน")) and first_valid_datetime(row.get("เสร็จจริง")) is None for _, row in calc_df.iterrows())
+            missing_finish_jobs = find_finished_jobs_without_finish(calc_df)
+            bad_finish_count = len(missing_finish_jobs)
             if bad_finish_count:
                 st.warning(f"งานระบุว่าเสร็จแต่ไม่มีเวลา Finish {bad_finish_count} รายการ ยังไม่นับว่า Drawing เสร็จครบ")
+            render_missing_finish_filter(missing_finish_jobs)
         st.caption("ความคืบหน้าเฉพาะงานผลิตภายใน ไม่รวมงานส่งจ้าง; แผนคิวปัจจุบันและแผนอ้างอิงเป็นคนละฐาน")
         if read_only:
             st.markdown("### 🗓️ แผนงาน Production")
