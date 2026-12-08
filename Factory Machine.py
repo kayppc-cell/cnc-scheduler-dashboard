@@ -2162,8 +2162,52 @@ if not standalone_only_mode:
 # =========================================================
 # 3. กำหนดสิทธิ์และความปลอดภัย & ตัวแปรเริ่มต้นระบบ
 # =========================================================
-ADMIN_PASSWORD = "pesadmin"
-VIEWER_PASSWORD = "pes1234"
+def dashboard_password_from_secrets(name):
+    """A missing or invalid secret disables that role; never use a built-in password."""
+    value = st.secrets.get(name, "")
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+def dashboard_password_matches(attempt, configured):
+    return (isinstance(attempt, str) and bool(configured)
+            and hmac.compare_digest(attempt.encode("utf-8"), configured.encode("utf-8")))
+
+
+ADMIN_PASSWORD = dashboard_password_from_secrets("TPC_ADMIN_PASSWORD")
+VIEWER_PASSWORD = dashboard_password_from_secrets("TPC_VIEWER_PASSWORD")
+DASHBOARD_PASSWORD_CONFIG_ERROR = ""
+if ADMIN_PASSWORD and VIEWER_PASSWORD and dashboard_password_matches(ADMIN_PASSWORD, VIEWER_PASSWORD):
+    DASHBOARD_PASSWORD_CONFIG_ERROR = "TPC_ADMIN_PASSWORD และ TPC_VIEWER_PASSWORD ต้องเป็นคนละรหัส กรุณาแก้ใน Secrets ของแอป"
+    ADMIN_PASSWORD = VIEWER_PASSWORD = ""
+elif not ADMIN_PASSWORD or not VIEWER_PASSWORD:
+    DASHBOARD_PASSWORD_CONFIG_ERROR = "ตั้ง TPC_ADMIN_PASSWORD และ TPC_VIEWER_PASSWORD ใน Secrets ของแอปเป็นข้อความในเครื่องหมายคำพูด และห้ามเป็นค่าว่าง สิทธิ์ที่ยังไม่ได้ตั้งจะเข้าใช้งานไม่ได้"
+
+
+def authenticate_dashboard_login(attempt):
+    for role, configured in (("admin", ADMIN_PASSWORD), ("viewer", VIEWER_PASSWORD)):
+        if dashboard_password_matches(attempt, configured):
+            st.session_state["user_role"] = role
+            st.session_state["_tpc_dashboard_password_digest"] = hashlib.sha256(configured.encode("utf-8")).hexdigest()
+            return True
+    return False
+
+
+def refresh_dashboard_login_session():
+    """Revalidate existing dashboard sessions on each full run without database I/O."""
+    role = st.session_state.get("user_role")
+    if role not in ("admin", "viewer"):
+        st.session_state.pop("_tpc_dashboard_password_digest", None)
+        return
+    configured = ADMIN_PASSWORD if role == "admin" else VIEWER_PASSWORD
+    digest = hashlib.sha256(configured.encode("utf-8")).hexdigest() if configured else ""
+    stored = st.session_state.get("_tpc_dashboard_password_digest")
+    if not digest or not isinstance(stored, str) or not hmac.compare_digest(stored, digest):
+        st.session_state["user_role"] = None
+        for key in ("_tpc_dashboard_password_digest", "operator_supervisor_grant",
+                    "tpc_timing_editor_grant", "_tpc_calendar_grant", "_tpc_calendar_draft",
+                    "pwd_dashboard", "pwd_monthly_report"):
+            st.session_state.pop(key, None)
+        st.session_state["_tpc_dashboard_relogin"] = True
 
 default_states = {
     "user_role": None,
@@ -2183,6 +2227,8 @@ default_states = {
 for k, v in default_states.items():
     if k not in st.session_state:
         st.session_state[k] = v
+
+refresh_dashboard_login_session()
 
 # รองรับ session ที่เปิดค้างจากเวอร์ชันก่อนเปลี่ยนชื่อเมนู
 if st.session_state.get("current_view") == "👷 โหมดช่างหน้าเครื่อง":
@@ -6894,7 +6940,7 @@ def render_department_creation_access(department):
         password = st.text_input(f"รหัสผู้ดูแลสำหรับจัดการใบงาน {label}", type="password")
         submitted = st.form_submit_button(f"ปลดล็อกจัดการใบงาน {label}")
     if submitted:
-        if hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+        if dashboard_password_matches(password, ADMIN_PASSWORD):
             st.session_state["operator_supervisor_grant"] = {
                 "digest": hashlib.sha256(ADMIN_PASSWORD.encode("utf-8")).hexdigest(),
                 "at": tpc_auth_time.time()}
@@ -8114,7 +8160,7 @@ def operator_supervisor_is_unlocked():
         return True
     grant = st.session_state.get("operator_supervisor_grant", {})
     digest = hashlib.sha256(ADMIN_PASSWORD.encode("utf-8")).hexdigest()
-    return (isinstance(grant, dict)
+    return (bool(ADMIN_PASSWORD) and isinstance(grant, dict)
             and hmac.compare_digest(str(grant.get("digest", "")), digest))
 
 
@@ -8266,7 +8312,7 @@ def render_department_urgent_work_order(tasks, department):
                 password = st.text_input("รหัสผู้ดูแล", type="password")
                 unlock = st.form_submit_button("ปลดล็อกสร้างงานด่วน")
             if unlock:
-                if hmac.compare_digest(password.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+                if dashboard_password_matches(password, ADMIN_PASSWORD):
                     st.session_state["operator_supervisor_grant"] = {
                         "digest": hashlib.sha256(ADMIN_PASSWORD.encode("utf-8")).hexdigest(), "at": tpc_auth_time.time()}
                     st.rerun()
@@ -13980,6 +14026,10 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
 elif st.session_state.current_view == "📊 แดชบอร์ดภาพรวมโรงงาน":
     if st.session_state.user_role is None:
         st.subheader("🔒 ยืนยันตัวตนสำหรับเข้าใช้งานแดชบอร์ดภาพรวมโรงงาน")
+        if DASHBOARD_PASSWORD_CONFIG_ERROR:
+            st.warning(DASHBOARD_PASSWORD_CONFIG_ERROR)
+        if st.session_state.pop("_tpc_dashboard_relogin", False):
+            st.info("การตั้งค่ารหัสผ่านเปลี่ยนแล้ว กรุณาเข้าสู่ระบบอีกครั้ง")
         st.info("กรุณากรอกรหัสผ่านเพื่อเข้าใช้งาน:\n* **ผู้บริหาร/วางแผน (แก้ไขได้):** รหัสผ่านระดับ Admin\n* **เข้าชมทั่วไป (ดูอย่างเดียว):** รหัสผ่านทั่วไป")
         with st.form("dashboard_login_form", clear_on_submit=False):
             col_pwd, col_btn = st.columns([3, 1])
@@ -13990,11 +14040,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 st.write("")
                 login_submitted = st.form_submit_button("🔓 เข้าสู่ระบบ", type="primary", use_container_width=True)
             if login_submitted:
-                if input_pwd == ADMIN_PASSWORD:
-                    st.session_state.user_role = "admin"
-                    st.rerun()
-                elif input_pwd == VIEWER_PASSWORD:
-                    st.session_state.user_role = "viewer"
+                if authenticate_dashboard_login(input_pwd):
                     st.rerun()
                 else:
                     st.error("รหัสผ่านไม่ถูกต้อง")
@@ -16933,6 +16979,10 @@ elif st.session_state.current_view == "📈 ติดตามสถานกา
 elif st.session_state.current_view == "📑 รายงานสรุปประจำเดือน":
     if st.session_state.user_role is None:
         st.subheader("🔒 ยืนยันตัวตนสำหรับเข้าใช้งานรายงานสรุปประจำเดือน")
+        if DASHBOARD_PASSWORD_CONFIG_ERROR:
+            st.warning(DASHBOARD_PASSWORD_CONFIG_ERROR)
+        if st.session_state.pop("_tpc_dashboard_relogin", False):
+            st.info("การตั้งค่ารหัสผ่านเปลี่ยนแล้ว กรุณาเข้าสู่ระบบอีกครั้ง")
         st.info("กรุณากรอกรหัสผ่านเพื่อเข้าใช้งาน:\n* **ผู้บริหาร/วางแผน:** รหัสผ่านระดับ Admin หรือ รหัสผ่านทั่วไป")
         with st.form("monthly_report_login_form", clear_on_submit=False):
             col_pwd, col_btn = st.columns([3, 1])
@@ -16943,11 +16993,7 @@ elif st.session_state.current_view == "📑 รายงานสรุปปร
                 st.write("")
                 login_submitted = st.form_submit_button("🔓 เข้าสู่ระบบ", type="primary", use_container_width=True)
             if login_submitted:
-                if input_pwd == ADMIN_PASSWORD:
-                    st.session_state.user_role = "admin"
-                    st.rerun()
-                elif input_pwd == VIEWER_PASSWORD:
-                    st.session_state.user_role = "viewer"
+                if authenticate_dashboard_login(input_pwd):
                     st.rerun()
                 else:
                     st.error("รหัสผ่านไม่ถูกต้อง")
