@@ -726,8 +726,17 @@ def capture_machine_time_before_transfer(job, now_dt):
     return progress
 
 
+def admin_dashboard_machine_transfer_allowed():
+    return (st.session_state.get("user_role") == "admin"
+            and st.session_state.get("current_view") == "📊 แดชบอร์ดภาพรวมโรงงาน")
+
+
 def move_work_order_with_timing(job_id, source_machine, target_machine, rendered_progress):
     """ย้ายโดยยึด snapshot สด พร้อมแยกต้นทุนต้นทางและช่วงรอ Start ปลายทาง"""
+    if not admin_dashboard_machine_transfer_allowed():
+        return False, "ย้ายเครื่องได้เฉพาะ Admin ในแดชบอร์ดเท่านั้น"
+    if source_machine == target_machine or target_machine not in MACHINE_LIST:
+        return False, "กรุณาเลือกเครื่องปลายทางที่ต่างจากเครื่องเดิม"
     try:
         endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_jobs"
         response = requests.get(endpoint, headers=get_supabase_headers(), params={"id": f"eq.{job_id}", "select": "*"}, timeout=8)
@@ -773,6 +782,79 @@ def move_work_order_with_timing(job_id, source_machine, target_machine, rendered
         return True, ""
     except Exception as exc:
         return False, safe_str(exc, "ย้ายเครื่องไม่สำเร็จ")
+
+
+def render_admin_machine_transfer(jobs):
+    if not admin_dashboard_machine_transfer_allowed():
+        return
+    with st.expander("🔁 ย้ายงานไปเครื่องอื่น — Admin เท่านั้น", expanded=False):
+        if not st.checkbox("เปิดเครื่องมือย้ายเครื่อง", key="admin_machine_transfer_open"):
+            return
+        receipt = st.session_state.get("admin_machine_transfer_receipt")
+        if receipt:
+            st.success(receipt["message"])
+            if not receipt["event_saved"]:
+                st.warning("ย้ายงานสำเร็จแล้ว แต่บันทึกกิจกรรมไม่ครบ กรุณาตรวจประวัติก่อนทำรายการอื่น")
+            st.button("✓ ย้ายเครื่องแล้ว", disabled=True, key="admin_machine_transfer_saved", use_container_width=True)
+            if st.button("ย้ายงานรายการถัดไป", key="admin_machine_transfer_next"):
+                st.session_state.pop("admin_machine_transfer_receipt", None)
+                st.session_state.pop("admin_machine_transfer_job", None)
+                st.rerun()
+            return
+        if not isinstance(jobs, pd.DataFrame) or jobs.empty:
+            st.info("ไม่มีงานที่สามารถย้ายเครื่องได้")
+            return
+        eligible = jobs[jobs["สถานะงาน"].isin(["🟧 รอคิวผลิต", "🟦 กำลังผลิต", "🟨 พักงาน (รอวัสดุ)"])].copy()
+        if eligible.empty:
+            st.info("ไม่มีงานรอคิว กำลังผลิต หรือพักงานที่ย้ายได้")
+            return
+        machine_col, plan_col = st.columns(2)
+        machine = machine_col.selectbox("เครื่องต้นทาง", ["ทั้งหมด"] + sorted(eligible["เลือกเครื่องจักร"].dropna().unique().tolist()), key="admin_machine_transfer_source")
+        if machine != "ทั้งหมด":
+            eligible = eligible[eligible["เลือกเครื่องจักร"].eq(machine)]
+        plan = plan_col.selectbox("แผนงาน", ["ทั้งหมด"] + sorted(eligible["แผนงาน"].dropna().astype(str).unique().tolist()), key="admin_machine_transfer_plan")
+        if plan != "ทั้งหมด":
+            eligible = eligible[eligible["แผนงาน"].astype(str).eq(plan)]
+        search = st.text_input("ค้นหา Drawing / ขั้นตอน", key="admin_machine_transfer_search").strip()
+        if search:
+            eligible = eligible[(eligible["ชื่อ Drawing."].fillna("").astype(str) + " " + eligible["ขั้นตอน (Step)"].fillna("").astype(str)).str.contains(search, case=False, regex=False)]
+        records = {safe_int(row["ID"]): row for row in eligible.to_dict("records")}
+        if not records:
+            st.info("ไม่พบงานตามตัวกรอง")
+            return
+        options = list(records)
+        if st.session_state.get("admin_machine_transfer_job") not in options:
+            st.session_state.pop("admin_machine_transfer_job", None)
+        job_id = st.selectbox("เลือกงานที่จะย้าย", options, key="admin_machine_transfer_job", format_func=lambda value:
+            f"{records[value]['เลือกเครื่องจักร']} | แผน {records[value]['แผนงาน']} | Drawing {records[value]['ชื่อ Drawing.']} | {records[value]['สถานะงาน']}")
+        row = records[job_id]
+        source_machine = safe_str(row.get("เลือกเครื่องจักร"))
+        progress = normalize_step_progress(row.get("ติดตาม Step"), row.get("ขั้นตอน (Step)"), row.get("สถานะงาน"), row.get("เริ่มจริง"), row.get("เสร็จจริง"))
+        step_index = progress["current_index"]
+        step_name = progress["steps"][step_index].get("name", "")
+        st.caption("ย้าย Step ปัจจุบันและ Step ที่เหลือของงานนี้ต่อท้ายคิวปลายทาง เก็บเวลาเดิม และรอกด Start ที่เครื่องใหม่")
+        with st.form(f"admin_machine_transfer_form_{job_id}_{source_machine}"):
+            target = st.selectbox("เครื่องปลายทาง", [name for name in MACHINE_LIST if name != source_machine])
+            reason = st.text_input("เหตุผลการย้าย *")
+            confirmed = st.checkbox("ยืนยันเครื่องต้นทาง ปลายทาง และงานที่เลือกถูกต้อง")
+            submitted = st.form_submit_button("ยืนยันย้ายเครื่องโดย Admin", type="primary", use_container_width=True)
+        if not submitted:
+            return
+        if not confirmed or not reason.strip():
+            st.warning("กรุณาระบุเหตุผลและติ๊กยืนยันก่อนย้ายเครื่อง")
+            return
+        ok, error = move_work_order_with_timing(job_id, source_machine, target, progress)
+        if not ok:
+            st.error("ย้ายเครื่องไม่สำเร็จ: " + error)
+            return
+        actor = safe_str(st.session_state.get("username"), "Admin")
+        event_saved = log_job_event(job_id, row.get("แผนงาน"), row.get("ชื่อ Drawing."), target, "Move Machine",
+            step_index + 1, step_name, reason=reason.strip(),
+            note=f"Admin {actor} ย้ายงานจาก {source_machine} ไป {target}", from_machine=source_machine, to_machine=target)
+        st.session_state["admin_machine_transfer_receipt"] = {
+            "message": f"ย้ายแผน {row.get('แผนงาน')} / Drawing {row.get('ชื่อ Drawing.')} จาก {source_machine} ไป {target} แล้ว — รอ Start ที่เครื่องใหม่",
+            "event_saved": event_saved}
+        st.rerun()
 
 
 def strict_job_guard_params(job_id, expected):
@@ -13772,54 +13854,6 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                         else:
                                             st.error(f"สลับคิวไม่สำเร็จ: {swap_error}")
 
-                    if is_step_running or is_step_hold or is_step_waiting:
-                        transfer_title = (
-                            "🔁 ย้ายงานไปเครื่องอื่น"
-                            if is_step_waiting else "🔁 ย้าย Step ปัจจุบันและ Step ที่เหลือไปเครื่องอื่น"
-                        )
-                        with st.expander(transfer_title, expanded=False):
-                            if is_step_waiting and not current_step_item.get("started_at"):
-                                st.caption("คิวนี้ยังไม่เคย Start ระบบจะเปลี่ยนเฉพาะเครื่องปลายทาง โดยไม่สร้างเวลาพักหรือเปลี่ยนเวลา Step")
-                            transfer_options = [machine for machine in operator_machine_options if machine != selected_m]
-                            with st.form(key=f"transfer_step_form_{target_id}"):
-                                transfer_machine = st.selectbox(
-                                    "เลือกเครื่องปลายทาง", transfer_options,
-                                    key=f"transfer_machine_{target_id}"
-                                )
-                                confirm_transfer = st.checkbox(
-                                    "ยืนยันย้ายไปเครื่องที่เลือกด้านบน", key=f"confirm_transfer_{target_id}"
-                                )
-                                transfer_button_label = (
-                                    "🔁 ย้ายงานไปเครื่องอื่น"
-                                    if is_step_waiting and not current_step_item.get("started_at")
-                                    else "🔁 ย้าย Step ปัจจุบันและ Step ที่เหลือ"
-                                )
-                                transfer_submitted = st.form_submit_button(
-                                    transfer_button_label, type="secondary",
-                                    use_container_width=True
-                                )
-                            if transfer_submitted:
-                                if not confirm_transfer:
-                                    st.warning("กรุณาติ๊กยืนยันการย้ายเครื่องก่อน")
-                                else:
-                                    transfer_saved, transfer_error = move_work_order_with_timing(target_id, selected_m, transfer_machine, step_progress)
-                                    if transfer_saved:
-                                        log_job_event(
-                                            target_id, plan_code, drawing_code, transfer_machine, "Move Machine",
-                                            current_step_index + 1, current_step_name,
-                                            reason="ย้ายเครื่อง",
-                                            note=(
-                                                f"ย้ายงานจาก {selected_m} ไป {transfer_machine}"
-                                                if is_step_waiting and not current_step_item.get("started_at")
-                                                else f"ย้าย Step ปัจจุบันและ Step ที่เหลือจาก {selected_m} ไป {transfer_machine}"
-                                            ),
-                                            from_machine=selected_m, to_machine=transfer_machine
-                                        )
-                                        st.toast(f"ย้ายไป {transfer_machine} แล้ว กรุณา Start ต่อที่เครื่องใหม่", icon="🔁")
-                                        st.rerun()
-                                    else:
-                                        st.error("ย้ายเครื่องไม่สำเร็จ: " + transfer_error)
-
                     completed_step_seconds = sum(step_elapsed_seconds(item) for item in tracked_steps if item.get("finished_at"))
                     if is_step_finished:
                         planned_seconds = max(0.0, tot_h * 3600.0)
@@ -13993,6 +14027,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 st.success(saved_calendar)
             if dashboard_tool == "settings":
                 render_plan_number_correction()
+                render_admin_machine_transfer(df_db)
                 render_work_calendar_admin(df_db)
                 with st.expander("🛠️ ติดตั้ง / อัปเดตเครื่องมือระบบ", expanded=False):
                     render_flow_installation_downloads("dashboard_settings")
