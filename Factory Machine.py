@@ -171,7 +171,7 @@ def render_touch_safe_chart(tpc_chart_key, figure, show_controls=True, **kwargs)
         "🔍 เปิดการลาก/ซูมกราฟนี้",
         value=False,
         key=f"{tpc_chart_key}_interactive",
-        help="เปิดเมื่อต้องการดูรายละเอียด ปิดเพื่อปัดเลื่อนหน้าเว็บได้สะดวกบนมือถือ",
+        help="วางเมาส์เพื่อดูรายละเอียดได้เสมอ เปิดตัวเลือกนี้เฉพาะเมื่อต้องการลากหรือซูมกราฟ",
     ) if show_controls else False
     chart = go.Figure(figure)
     # กราฟพื้นขาวต้องใช้ตัวอักษรเข้มทั้งใน Light/Dark โดยไม่รับ Streamlit theme ทับ
@@ -195,13 +195,14 @@ def render_touch_safe_chart(tpc_chart_key, figure, show_controls=True, **kwargs)
     config = dict(kwargs.pop("config", {}) or {})
     config.update({
         "responsive": True,
-        "staticPlot": not interactive,
+        # Keep hover tooltips even when pan/zoom is locked by dragmode/fixedrange.
+        "staticPlot": False,
         "displayModeBar": interactive,
         "scrollZoom": False,
         "doubleClick": "reset" if interactive else False,
     })
     if show_controls and not interactive:
-        st.caption("ปัดเลื่อนหน้าได้ตามปกติ • เปิดการลาก/ซูมด้านบนเพื่อดูรายละเอียดกราฟ")
+        st.caption("วางเมาส์บนกราฟเพื่อดูรายละเอียด • ปัดเลื่อนหน้าได้ตามปกติ • เปิดตัวเลือกด้านบนเมื่อต้องการลาก/ซูม")
     return st.plotly_chart(chart, config=config, **kwargs)
 
 def render_batch_action_queue_selection(jobs, reviewed_ids, action, nonce):
@@ -733,8 +734,9 @@ def admin_dashboard_machine_transfer_allowed():
 
 def move_work_order_with_timing(job_id, source_machine, target_machine, rendered_progress):
     """ย้ายโดยยึด snapshot สด พร้อมแยกต้นทุนต้นทางและช่วงรอ Start ปลายทาง"""
-    if not admin_dashboard_machine_transfer_allowed():
-        return False, "ย้ายเครื่องได้เฉพาะ Admin ในแดชบอร์ดเท่านั้น"
+    if (not admin_dashboard_machine_transfer_allowed()
+            and st.session_state.get("current_view") not in ("👷 โหมดหน้าเครื่อง", "🎓 โหมดฝึกหน้าเครื่อง")):
+        return False, "ย้ายเครื่องได้จากโหมดหน้าเครื่อง หรือ Admin ในแดชบอร์ดเท่านั้น"
     if source_machine == target_machine or target_machine not in MACHINE_LIST:
         return False, "กรุณาเลือกเครื่องปลายทางที่ต่างจากเครื่องเดิม"
     try:
@@ -4365,6 +4367,373 @@ def render_plan_rescue_simulator(jobs, masters, summary):
             st.info("ข้อมูลคิว กะ หรือเงื่อนไขเปลี่ยนแล้ว กรุณากดจำลองใหม่")
 
 
+def recovery_unstarted_job(row):
+    """Only untouched waiting jobs may be rearranged by the recovery simulator."""
+    if safe_str(row.get("สถานะงาน")) != "🟧 รอคิวผลิต":
+        return False
+    if any(first_valid_datetime(row.get(key)) is not None for key in ("เริ่มจริง", "เสร็จจริง", "เริ่มพักจริง", "hold_started_at")):
+        return False
+    if safe_float(row.get("เวลาพักสะสม (วินาที)"), 0) != 0:
+        return False
+    progress = production_schedule_metadata(row)
+    if any(progress.get(key) for key in ("machine_time_segments", "cancelled_start_history", "restart_history")):
+        return False
+    steps = progress.get("steps", [])
+    if not isinstance(steps, list):
+        return False
+    for step in steps:
+        if not isinstance(step, dict) or any(step.get(key) for key in ("started_at", "finished_at", "pending_pause_started_at")) or safe_float(step.get("paused_seconds"), 0) != 0:
+            return False
+    return True
+
+
+def recovery_forecast(jobs, now):
+    """Use the central scheduler with an isolated, complete scenario snapshot."""
+    existed = "_tpc_flow_jobs_snapshot" in st.session_state
+    previous = st.session_state.get("_tpc_flow_jobs_snapshot")
+    try:
+        st.session_state["_tpc_flow_jobs_snapshot"] = jobs
+        return calculate_production_chain(jobs, active_only=True, as_of=now)
+    finally:
+        if existed:
+            st.session_state["_tpc_flow_jobs_snapshot"] = previous
+        else:
+            st.session_state.pop("_tpc_flow_jobs_snapshot", None)
+
+
+def recovery_prepare_snapshot(jobs, now):
+    import copy
+    import math
+    required = {"ID", "แผนงาน", "ชื่อ Drawing.", "เลือกเครื่องจักร", "สถานะงาน", "วัน-เวลาขึ้นงาน"}
+    if not isinstance(jobs, pd.DataFrame) or jobs.empty or not required.issubset(jobs.columns):
+        raise ValueError("ข้อมูลคิวไม่ครบ กรุณาอัปเดตข้อมูลรายงานก่อนวิเคราะห์")
+    source = jobs.copy(deep=True).reset_index(drop=True)
+    ids = source["ID"].map(lambda value: safe_int(value, 0))
+    if ids.le(0).any() or ids.duplicated().any():
+        raise ValueError("ID งานไม่ถูกต้องหรือซ้ำ จึงยังจำลองอย่างปลอดภัยไม่ได้")
+    source["ID"] = ids
+    source["ติดตาม Step"] = [copy.deepcopy(production_schedule_metadata(row)) for row in source.to_dict("records")]
+    for index, row in source.iterrows():
+        if not is_deadline_active_status(row.get("สถานะงาน")):
+            continue
+        minutes = get_planned_minutes(row)
+        values = [safe_float(row.get(field), default) for field, default in
+                  (("Setup (น.)", DEFAULT_SETUP_MINUTES), ("Basic (น.)", DEFAULT_BASIC_MINUTES), ("โปรแกรม (น.)", DEFAULT_PROGRAM_MINUTES))]
+        if not math.isfinite(minutes) or minutes <= 0 or any(not math.isfinite(value) or value < 0 for value in values) or safe_str(row.get("เลือกเครื่องจักร")) not in MACHINE_LIST:
+            raise ValueError(f"ID {safe_int(row.get('ID'))} มีเครื่องหรือเวลาแผนไม่ครบ ต้องตรวจข้อมูลก่อนจำลอง")
+        # A recovery plan starts now, never schedules an unstarted job in the past.
+        if "รอคิว" in safe_str(row.get("สถานะงาน")) and first_valid_datetime(row.get("เริ่มจริง")) is None:
+            metadata = copy.deepcopy(production_schedule_metadata(row))
+            not_before = production_not_before(row)
+            metadata["schedule_mode"] = "manual"
+            metadata["planned_not_before"] = max(now, not_before or now).isoformat()
+            source.at[index, "ติดตาม Step"] = metadata
+    return source
+
+
+def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time_factor=1.0,
+                     extra_setup=0.0, external_return=None, chosen_job=0,
+                     scenario_limit=40, budget_seconds=12.0):
+    """Bounded independent what-if scenarios. No API calls and no production writes."""
+    import math
+    started = tpc_auth_time.perf_counter()
+    if not 1 <= candidate_limit <= 8 or not 1 <= scenario_limit <= 40 or not 0 < budget_seconds <= 30:
+        raise ValueError("ขอบเขตการวิเคราะห์ไม่ถูกต้อง")
+    if not math.isfinite(time_factor) or not 0.5 <= time_factor <= 2 or not math.isfinite(extra_setup) or not 0 <= extra_setup <= 1440:
+        raise ValueError("ตัวคูณเวลาหรือ Setup เพิ่มไม่ถูกต้อง")
+    selected = {safe_str(value) for value in selected_plans if safe_str(value)}
+    if not selected or len(selected) > 3:
+        raise ValueError("เลือกครั้งละ 1–3 แผนเพื่อลดเวลาวิเคราะห์")
+    if external_return is not None and external_return <= now:
+        raise ValueError("วันรับกลับจากผู้รับจ้างต้องอยู่หลังเวลาที่วิเคราะห์")
+    source = recovery_prepare_snapshot(jobs, now)
+    records = {safe_int(row["ID"]): row for row in source.to_dict("records")}
+    before = recovery_forecast(source, now)
+    old_finishes = rescue_plan_finishes(before)
+    due = {}
+    for master in masters.to_dict("records"):
+        plan = safe_str(master.get("plan_code"))
+        date = first_valid_datetime(master.get("customer_due"))
+        if plan in due:
+            raise ValueError("กรอบ Production ซ้ำสำหรับแผน " + plan)
+        due[plan] = date
+    external_existing = {safe_str(row.get("แผนงาน")) for row in records.values() if "จ้างภายนอก" in safe_str(row.get("สถานะงาน"))}
+    quality_issues = []
+    for row in records.values():
+        status = safe_str(row.get("สถานะงาน"))
+        start, finish = first_valid_datetime(row.get("เริ่มจริง")), first_valid_datetime(row.get("เสร็จจริง"))
+        issue = ("สถานะเสร็จแต่ไม่มี Finish" if "เสร็จสิ้น" in status and finish is None else
+                 "งานเริ่มแล้วแต่ไม่มี Start" if any(word in status for word in ("กำลังผลิต", "พักงาน", "รอวัสดุ")) and start is None else
+                 "คิวยังไม่เสร็จแต่มี Finish" if is_deadline_active_status(status) and finish is not None else "")
+        if issue:
+            quality_issues.append({"ID": safe_int(row["ID"]), "แผนงาน": safe_str(row.get("แผนงาน")), "ข้อมูลต้องตรวจสอบ": issue})
+    uncertain_plans = external_existing | {item["แผนงาน"] for item in quality_issues}
+    forecast = {safe_int(row["ID"]): row for row in before.to_dict("records")}
+    priorities, paths = [], {}
+    for plan, finish in old_finishes.items():
+        entries = [row for row in forecast.values() if safe_str(row.get("แผนงาน")) == plan]
+        end_jobs = [row for row in entries if finish is not None and first_valid_datetime(row.get("_chain_finish")) == finish]
+        path, stack = set(), [safe_int(row["ID"]) for row in end_jobs]
+        while stack:
+            job_id = stack.pop()
+            if job_id in path:
+                continue
+            path.add(job_id)
+            previous = flow_previous_job_id(records.get(job_id, {}))
+            if previous in records:
+                stack.append(previous)
+        paths[plan] = path
+        deadline = due.get(plan)
+        problems = []
+        if deadline is None:
+            problems.append("ไม่มีกำหนด Production")
+        if finish is None:
+            problems.append("คำนวณวันจบไม่ครบ / ตรวจเส้นทางก่อน")
+        if plan in external_existing:
+            problems.append("มีงานจ้างเดิมที่ยังไม่ได้รวมวันรับกลับ")
+        if any(item["แผนงาน"] == plan for item in quality_issues):
+            problems.append("สถานะกับเวลา Start/Finish ขัดกัน")
+        priorities.append({"แผนงาน": plan, "กำหนด Production": deadline, "คาดจบฐานจำลอง": finish,
+                           "เกินกำหนด (ชม.ปฏิทิน)": round(max(0, (finish-deadline).total_seconds()/3600), 2) if finish and deadline else None,
+                           "คิวผลิตที่เหลือ": len(entries), "ข้อมูลต้องตรวจสอบ": " | ".join(problems) or "ไม่มีที่ตรวจพบจากชุดข้อมูลนี้"})
+    priorities.sort(key=lambda row: (row["กำหนด Production"] or datetime.max, -(row["เกินกำหนด (ชม.ปฏิทิน)"] or 0), row["แผนงาน"]))
+    workloads = []
+    for machine, group in before.groupby("เลือกเครื่องจักร", sort=False):
+        waiting = group[group["สถานะงาน"].astype(str).str.contains("รอคิว", na=False)]
+        finishes = [first_valid_datetime(value) for value in group["_chain_finish"]]
+        workloads.append({"เครื่องจักร": machine, "คิวรอ": len(waiting),
+                          "ภาระคิวรอ (ชม.)": round(sum(get_planned_minutes(row) for row in waiting.to_dict("records"))/60, 2),
+                          "กำลังผลิต / พัก": len(group)-len(waiting), "แผนที่ใช้เครื่อง": group["แผนงาน"].nunique(),
+                          "คาดจบคิวเครื่อง": max(finishes) if finishes and all(value is not None for value in finishes) else None})
+    workloads.sort(key=lambda row: -row["ภาระคิวรอ (ชม.)"])
+    eligible = [row for row in records.values() if safe_str(row.get("แผนงาน")) in selected and recovery_unstarted_job(row)
+                and safe_int(row["ID"]) in forecast and old_finishes.get(safe_str(row.get("แผนงาน"))) is not None]
+    def candidate_key(row):
+        plan = safe_str(row.get("แผนงาน"))
+        return (safe_int(row["ID"]) not in paths.get(plan, set()),
+                -(first_valid_datetime(forecast[safe_int(row["ID"])].get("_chain_finish")) or now).timestamp(),
+                -get_planned_minutes(row), safe_int(row["ID"]))
+    eligible.sort(key=candidate_key)
+    if chosen_job:
+        candidates = [row for row in eligible if safe_int(row["ID"]) == chosen_job]
+        if not candidates:
+            raise ValueError("งานที่เลือกเริ่มแล้ว มีประวัติเวลา หรือข้อมูลเส้นทางไม่ครบ กรุณาอัปเดตข้อมูล")
+    else:
+        pools = [[row for row in eligible if safe_str(row.get("แผนงาน")) == item["แผนงาน"]]
+                 for item in priorities if item["แผนงาน"] in selected]
+        candidates = []
+        while any(pools) and len(candidates) < candidate_limit:
+            for pool in pools:
+                if pool and len(candidates) < candidate_limit:
+                    candidates.append(pool.pop(0))
+    candidate_rows = [{"ID คิว": safe_int(row["ID"]), "แผนงาน": safe_str(row.get("แผนงาน")), "Drawing": safe_str(row.get("ชื่อ Drawing.")),
+                       "Process": safe_str(row.get("ขั้นตอน (Step)")), "เครื่องจักร": safe_str(row.get("เลือกเครื่องจักร")),
+                       "เวลาแผน (นาที)": get_planned_minutes(row),
+                       "เหตุผลที่หยิบมาทดลอง": "อยู่ในเส้นทางของ Process ที่จบแผนช้าที่สุด" if safe_int(row["ID"]) in paths.get(safe_str(row.get("แผนงาน")), set()) else "คิวรออื่นในแผนที่เลือก"}
+                      for row in candidates]
+    proposals, skipped, requests_to_try = [], [], []
+    limited = len(candidates) < len(eligible)
+    for row in candidates:
+        job_id, machine = safe_int(row["ID"]), safe_str(row.get("เลือกเครื่องจักร"))
+        queue = sorted([other for other in records.values() if safe_str(other.get("เลือกเครื่องจักร")) == machine and recovery_unstarted_job(other)], key=get_production_queue_sort_key)
+        position = next(i for i, other in enumerate(queue) if safe_int(other["ID"]) == job_id)
+        earlier, later = queue[:position], queue[position+1:]
+        partners = ([earlier[0], max(earlier, key=get_planned_minutes)] if earlier else []) + ([min(later, key=get_planned_minutes)] if later else [])
+        for partner in {safe_int(other["ID"]): other for other in partners}.values():
+            requests_to_try.append(("swap", job_id, safe_int(partner["ID"])))
+        alternatives = rescue_alternative_machines(machine)
+        limited = limited or len(alternatives) > 2
+        # Try the two machines with the earliest forecast availability, not every machine.
+        tails = {safe_str(item["เครื่องจักร"]): item["คาดจบคิวเครื่อง"] for item in workloads}
+        alternatives = sorted(alternatives, key=lambda name: (tails.get(name) is None and name in tails, tails.get(name) or now, name))[:2]
+        requests_to_try.extend(("move", job_id, target) for target in alternatives)
+        if external_return is not None:
+            requests_to_try.append(("external", job_id, None))
+    seen = set()
+    tried = 0
+    impacts_by_option = {}
+    for action, job_id, target in requests_to_try:
+        if tried >= scenario_limit or tpc_auth_time.perf_counter()-started >= budget_seconds:
+            limited = True
+            break
+        row = records[job_id]
+        plan, machine = safe_str(row.get("แผนงาน")), safe_str(row.get("เลือกเครื่องจักร"))
+        scenario = source.copy(deep=True)
+        index = scenario.index[scenario["ID"].eq(job_id)][0]
+        extra_finish = {}
+        affected = [job_id]
+        if action == "swap":
+            signature = (action, min(job_id, target), max(job_id, target))
+            if signature in seen:
+                continue
+            seen.add(signature)
+            queue = sorted([other for other in records.values() if safe_str(other.get("เลือกเครื่องจักร")) == machine and recovery_unstarted_job(other)], key=get_production_queue_sort_key)
+            order = [safe_int(other["ID"]) for other in queue]
+            a, b = order.index(job_id), order.index(target)
+            order[a], order[b] = order[b], order[a]
+            anchor = first_valid_datetime(queue[0].get("วัน-เวลาขึ้นงาน")) or now
+            for rank, rid in enumerate(order):
+                scenario.loc[scenario["ID"].eq(rid), "วัน-เวลาขึ้นงาน"] = anchor + timedelta(microseconds=rank)
+            affected = [job_id, target]
+            label = f"สลับคิว {job_id} ↔ {target} บน {machine}"
+            assumption = "สลับตำแหน่งคิวรอทั้งสอง โดยคงข้อกำหนดเริ่มและลำดับ Process; ไม่แทรกหน้างานที่ Start แล้ว"
+        elif action == "move":
+            tail = [first_valid_datetime(other.get("วัน-เวลาขึ้นงาน")) for other in records.values()
+                    if safe_str(other.get("เลือกเครื่องจักร")) == target and is_deadline_active_status(other.get("สถานะงาน"))]
+            scenario.at[index, "เลือกเครื่องจักร"] = target
+            scenario.at[index, "วัน-เวลาขึ้นงาน"] = max([now] + [value for value in tail if value is not None]) + timedelta(seconds=1)
+            for field, default in (("Setup (น.)", DEFAULT_SETUP_MINUTES), ("Basic (น.)", DEFAULT_BASIC_MINUTES), ("โปรแกรม (น.)", DEFAULT_PROGRAM_MINUTES)):
+                scenario.at[index, field] = safe_float(row.get(field), default) * time_factor + (extra_setup if field == "Setup (น.)" else 0)
+            label = f"ย้ายคิว {job_id}: {machine} → {target}"
+            assumption = f"ต่อท้ายเครื่องในกลุ่มทดแทน; เวลา × {time_factor:g} และ Setup เพิ่ม {extra_setup:g} นาที ต้องตรวจเครื่อง/Tool/Fixture/คนจริง"
+        else:
+            case_id = safe_str(row.get("flow_case_id"))
+            family = [other for other in records.values() if safe_str(other.get("แผนงาน")) == plan
+                      and normalize_filter_key(other.get("ชื่อ Drawing.")) == normalize_filter_key(row.get("ชื่อ Drawing."))]
+            remaining = [other for other in family if is_deadline_active_status(other.get("สถานะงาน"))]
+            signature = (action, case_id)
+            if signature in seen:
+                continue
+            if not case_id or any(safe_str(other.get("flow_case_id")) != case_id for other in family) or not remaining or not all(recovery_unstarted_job(other) for other in remaining):
+                skipped.append(f"ID {job_id}: ยังจำลองส่งจ้างทั้ง Drawing ไม่ได้ — เส้นทางไม่ชัดหรือมี Process ที่เริ่มแล้ว")
+                continue
+            seen.add(signature)
+            affected = [safe_int(other["ID"]) for other in remaining]
+            if any(flow_previous_job_id(other) in affected and safe_int(other["ID"]) not in affected for other in records.values() if is_deadline_active_status(other.get("สถานะงาน"))):
+                skipped.append(f"ID {job_id}: มี Process นอก Drawing อ้างอิงงานที่จะส่งจ้าง ต้องตรวจเส้นทางก่อน")
+                continue
+            scenario.loc[scenario["ID"].isin(affected), "สถานะงาน"] = "🟪 จ้างภายนอก (จำลองเท่านั้น)"
+            extra_finish[plan] = external_return
+            label = f"ส่งจ้าง Drawing {safe_str(row.get('ชื่อ Drawing.'))} ทั้ง {len(affected)} Process ที่เหลือ"
+            assumption = "สมมติรับกลับครบพร้อมส่งตรวจ QC " + external_return.strftime("%d/%m/%Y %H:%M") + "; ยังไม่รวมเวลาตรวจ QC/ส่งมอบหรือค่าใช้จ่าย และไม่ลบงานจริง"
+        tried += 1
+        after = recovery_forecast(scenario, now)
+        new_finishes = rescue_plan_finishes(after)
+        for external_plan, returned in extra_finish.items():
+            if external_plan not in new_finishes:
+                new_finishes[external_plan] = returned
+            elif new_finishes[external_plan] is not None:
+                new_finishes[external_plan] = max(new_finishes[external_plan], returned)
+        finish = new_finishes.get(plan)
+        unknown, worse, new_late, details = [], [], [], []
+        for other, old_finish in old_finishes.items():
+            new_finish, deadline = new_finishes.get(other), due.get(other)
+            if old_finish is None or new_finish is None or deadline is None or other in uncertain_plans:
+                unknown.append(other)
+            change = (new_finish-old_finish).total_seconds()/3600 if old_finish and new_finish else None
+            if change is not None and change > 1/3600 and other != plan:
+                worse.append(other)
+                if deadline is not None and old_finish <= deadline < new_finish:
+                    new_late.append(other)
+            if change is None or abs(change) > 1/3600 or other == plan:
+                details.append({"แผนงาน": other, "กำหนด Production": deadline, "จบก่อน": old_finish, "จบหลัง": new_finish,
+                                "ช้าลง (+) / เร็วขึ้น (-) ชม.ปฏิทิน": round(change, 2) if change is not None else None})
+        gain = (old_finishes[plan]-finish).total_seconds()/3600 if finish else None
+        verified = finish is not None and due.get(plan) is not None and plan not in uncertain_plans
+        proposals.append({"ทางเลือก": label, "แผนหลัก": plan, "ID งานที่เกี่ยวข้อง": ", ".join(map(str, affected)),
+                          "คาดจบก่อน": old_finishes[plan], "คาดจบหลัง": finish,
+                          "แผนหลักเร็วขึ้น (ชม.ปฏิทิน)": round(gain, 2) if gain is not None else None,
+                          "ผลต่อแผนหลัก": ("ทัน Production ตามสมมติฐาน" if finish <= due[plan] else "ยังเกิน Production") if verified else "ข้อมูลไม่ครบ ยังสรุปว่าทันไม่ได้",
+                          "แผนอื่นหลุดกำหนดเพิ่ม": ", ".join(new_late) or "ไม่พบในแผนที่มีข้อมูลครบ",
+                          "แผนอื่นช้าลง": ", ".join(worse) or "ไม่พบจากวันจบที่คำนวณได้",
+                          "แผนที่ข้อมูลยังไม่ครบ": ", ".join(unknown) or "ไม่มีที่ตรวจพบ",
+                          "สมมติฐาน / สิ่งที่ต้องตรวจ": assumption,
+                          "_rank": (not verified, gain is None or gain <= 0, bool(new_late), bool(unknown), len(worse), -(gain or 0))})
+        impacts_by_option[label] = details
+    proposals.sort(key=lambda item: item["_rank"])
+    for item in proposals:
+        item.pop("_rank")
+    return {"priorities": priorities, "workloads": workloads, "candidates": candidate_rows,
+            "options": proposals, "impacts": impacts_by_option, "skipped": list(dict.fromkeys(skipped)),
+            "eligible_count": len(eligible), "scenario_count": tried, "quality_issues": quality_issues,
+            "limited": limited, "as_of": now.strftime("%d/%m/%Y %H:%M:%S"),
+            "seconds": round(tpc_auth_time.perf_counter()-started, 2)}
+
+
+def render_plan_recovery_center(jobs, masters, summary):
+    if not admin_dashboard_machine_transfer_allowed():
+        return
+    with st.expander("🧭 ผู้ช่วยวิเคราะห์กู้แผน — จำลองก่อนปรับจริง", expanded=False):
+        if not st.checkbox("เปิดผู้ช่วยวิเคราะห์กู้แผน", key="recovery_open"):
+            return
+        st.info("เริ่มจากแผนที่กำหนดส่งใกล้ที่สุด แล้วเทียบผลต่อทั้งระบบ ทุกทางเลือกเป็นการทดลองแยกกัน ยังไม่สลับคิว ย้ายเครื่อง ส่งจ้าง หรือแก้ข้อมูลจริง")
+        options = summary["แผนงาน"].astype(str).tolist()
+        if not options:
+            st.info("ไม่มีแผนในมุมมองนี้")
+            return
+        due = {safe_str(row.get("plan_code")): first_valid_datetime(row.get("customer_due")) for row in masters.to_dict("records")}
+        options.sort(key=lambda plan: (due.get(plan) or datetime.max, plan))
+        now = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
+        with st.form("recovery_analysis_form"):
+            plans = st.multiselect("แผนที่ต้องการช่วย (ครั้งละไม่เกิน 3 แผน)", options, default=options[:3],
+                                   format_func=lambda plan: plan + " | กำหนด " + (due[plan].strftime("%d/%m/%Y %H:%M") if due.get(plan) else "ยังไม่ระบุ"))
+            count = st.selectbox("จำนวนคิวที่จะหยิบมาทดลองอัตโนมัติ", [3, 5, 8], index=1)
+            job_options = [0] + [safe_int(row["ID"]) for row in jobs.to_dict("records") if safe_str(row.get("แผนงาน")) in options and recovery_unstarted_job(row)]
+            labels = {safe_int(row["ID"]): f"{row.get('แผนงาน')} | {row.get('ชื่อ Drawing.')} | {row.get('เลือกเครื่องจักร')} | ID {safe_int(row['ID'])}" for row in jobs.to_dict("records")}
+            chosen = st.selectbox("หรือเลือกคิวเองเพื่อเจาะจงวิเคราะห์", job_options, format_func=lambda value: "จัดอันดับคิวให้อัตโนมัติ" if value == 0 else labels[value])
+            left, right = st.columns(2)
+            factor = left.number_input("ตัวคูณเวลาหลังย้ายเครื่อง", min_value=0.5, max_value=2.0, value=1.0, step=0.1)
+            setup = right.number_input("Setup เพิ่มเมื่อย้าย (นาที)", min_value=0.0, max_value=1440.0, value=0.0, step=5.0)
+            external = st.checkbox("รวมทางเลือกส่งจ้างทุก Process ผลิตที่เหลือ โดยคง QC ไว้", value=False)
+            left, right = st.columns(2)
+            return_day = left.date_input("วันรับกลับจากผู้รับจ้างที่ใช้สมมติ", (now + timedelta(days=7)).date(), format="DD/MM/YYYY")
+            return_time = right.time_input("เวลารับกลับที่ใช้สมมติ", dtime(8, 30))
+            st.caption("วันรับกลับเป็นค่าที่ผู้วางแผนระบุ ต้องยืนยันกับผู้รับจ้าง การวิเคราะห์ไม่รวมเวลาตรวจ QC/ส่งมอบ; เริ่มคิวรอไม่ก่อนเวลาวิเคราะห์ จึงอาจต่างจากกราฟที่ยังมีเวลาเก่า")
+            submitted = st.form_submit_button("🔎 วิเคราะห์และจัดอันดับทางเลือก", type="primary", use_container_width=True)
+        settings = (plans, count, chosen, factor, setup, external, str(return_day), str(return_time))
+        # Compute the signature only after explicitly opening this admin tool.
+        signature = hashlib.sha256((jobs.to_json(date_format="iso", default_handler=str) + masters.to_json(date_format="iso", default_handler=str)
+                                    + repr(calendar_changes()) + repr(settings)).encode()).hexdigest()
+        if submitted:
+            try:
+                with st.spinner("กำลังเทียบคิวทั้งระบบ เฉพาะทางเลือกในขอบเขตที่เลือก"):
+                    result = recovery_analyze(jobs, masters, plans, now, int(count), float(factor), float(setup),
+                                              datetime.combine(return_day, return_time) if external else None, chosen)
+                st.session_state["recovery_analysis"] = {"signature": signature, "result": result}
+            except (ValueError, TypeError, KeyError) as exc:
+                st.session_state.pop("recovery_analysis", None)
+                st.error("ยังวิเคราะห์ไม่ได้: " + str(exc))
+        saved = st.session_state.get("recovery_analysis", {})
+        if not saved:
+            return
+        if saved.get("signature") != signature:
+            st.warning("ข้อมูลคิว กะ หรือเงื่อนไขเปลี่ยนแล้ว กดวิเคราะห์ใหม่ก่อนใช้ผลนี้")
+            return
+        result = saved["result"]
+        st.caption(f"ฐานจำลอง ณ {result['as_of']} • คำนวณ {result['scenario_count']} ทางเลือกใน {result['seconds']:.2f} วินาที • ไม่มีการเขียนฐานข้อมูล")
+        st.markdown("**1. แผนที่ควรตรวจตามกำหนด Production**")
+        st.dataframe(pd.DataFrame(result["priorities"]), hide_index=True, use_container_width=True)
+        if result["quality_issues"]:
+            st.warning("พบสถานะกับเวลาไม่สอดคล้องกัน ต้องตรวจข้อมูลก่อนสรุปว่าแผนกู้ได้ทัน")
+            st.dataframe(pd.DataFrame(result["quality_issues"]), hide_index=True, use_container_width=True)
+        st.markdown("**2. เครื่องที่มีภาระคิวรอมาก — ยังไม่ใช่การยืนยันสาเหตุคอขวด**")
+        st.dataframe(pd.DataFrame(result["workloads"]), hide_index=True, use_container_width=True)
+        st.markdown("**3. คิวที่หยิบมาทดลอง**")
+        st.dataframe(pd.DataFrame(result["candidates"]), hide_index=True, use_container_width=True)
+        st.markdown("**4. เปรียบเทียบทางเลือก (แต่ละแถวเป็นคนละสถานการณ์)**")
+        st.caption("เรียงทางเลือกที่ช่วยวันจบแผนก่อน แล้วพิจารณาแผนอื่นที่หลุดกำหนดเพิ่ม ข้อมูลไม่ครบ และแผนอื่นที่ช้าลง ไม่ใช่คำตอบที่ดีที่สุดจากทุกคิวในโรงงาน")
+        if result["options"]:
+            useful = [row for row in result["options"] if (row["แผนหลักเร็วขึ้น (ชม.ปฏิทิน)"] or 0) > 0
+                      and "ยังสรุปว่าทันไม่ได้" not in row["ผลต่อแผนหลัก"]]
+            if useful:
+                first = useful[0]
+                st.markdown(f"**ทางเลือกแรกที่ควรตรวจ:** {first['ทางเลือก']} — แผน {first['แผนหลัก']} เร็วขึ้น {first['แผนหลักเร็วขึ้น (ชม.ปฏิทิน)']:,.2f} ชม.ปฏิทิน")
+                st.caption("แผนอื่นหลุดกำหนดเพิ่ม: " + first["แผนอื่นหลุดกำหนดเพิ่ม"] + " | แผนอื่นช้าลง: " + first["แผนอื่นช้าลง"])
+            else:
+                st.warning("ยังไม่พบทางเลือกในชุดที่ทดลองซึ่งยืนยันข้อมูลได้และช่วยวันจบแผนให้เร็วขึ้น ลองเจาะจงคิวอื่นหรือตรวจข้อมูลหน้างานก่อน")
+            st.dataframe(pd.DataFrame(result["options"]), hide_index=True, use_container_width=True)
+            selected_option = st.selectbox("ดูผลกระทบรายแผนของทางเลือก", [row["ทางเลือก"] for row in result["options"]], key="recovery_impact_option")
+            st.dataframe(pd.DataFrame(result["impacts"][selected_option]), hide_index=True, use_container_width=True)
+        else:
+            st.info("ยังไม่มีทางเลือกที่วิเคราะห์ได้ ลองเลือกคิวเองหรือตรวจ Process ที่มีประวัติเริ่มและข้อมูลไม่ครบ")
+        if result["limited"]:
+            st.warning("วิเคราะห์เฉพาะบางคิวและเครื่องทดแทนสูงสุด 2 เครื่องต่อคิว จำกัด 40 ทางเลือกและเวลาคำนวณประมาณ 12 วินาที ผลนี้ยังไม่ครอบคลุมทุกทางเลือก ลองเจาะจงคิวแล้ววิเคราะห์เพิ่มได้")
+        st.caption(f"คิวที่เข้าเกณฑ์ในแผนที่เลือก {result['eligible_count']} คิว; ไม่ย้ายหรือสลับงานที่เริ่มแล้ว/มีประวัติเวลา")
+        for message in result["skipped"][:8]:
+            st.warning(message)
+        st.info("เลือกแนวทางแล้วให้ Admin ใช้เมนูสลับคิว ย้ายเครื่อง หรืองานจ้างภายนอกเดิม โดยอัปเดตข้อมูลและตรวจรายการล่าสุดอีกครั้ง ผลจำลองนี้ไม่มีปุ่มนำไปเปลี่ยนงานจริงอัตโนมัติ")
+
+
 def build_project_graph_details_table(summary):
     """Display the graph snapshot directly; do not recalculate its dates or risk."""
     columns = ["แผนงาน", "สถานะ", "เริ่ม Production", "สิ้นสุด Production", "เริ่มผลิต", "จบผลิต",
@@ -5038,7 +5407,7 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
     if executive_issues:
         st.markdown("#### 🚨 ปัญหา ผลกระทบ และสิ่งที่ต้องตัดสินใจ")
         if is_admin and not read_only:
-            render_plan_rescue_simulator(calc_df, production_form_masters, summary_view)
+            render_plan_recovery_center(calc_df, production_form_masters, summary_view)
         st.caption("ผลประเมินระดับแผนรวมทุกเครื่องและ Drawing ไม่ใช่ผลของเครื่องที่เปิดดูเพียงเครื่องเดียว; สถานะรอผลิต/กำลังผลิตเป็นข้อมูลจริง ส่วนวันจบและความเสี่ยงเป็นค่าคาดการณ์")
         for issue_no, issue in enumerate(executive_issues[:5], start=1):
             issue_box = st.error if issue["level"] == "critical" else st.warning
@@ -13899,6 +14268,54 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                             st.rerun()
                                         else:
                                             st.error(f"สลับคิวไม่สำเร็จ: {swap_error}")
+
+                    if is_step_running or is_step_hold or is_step_waiting:
+                        transfer_title = (
+                            "🔁 ย้ายงานไปเครื่องอื่น"
+                            if is_step_waiting else "🔁 ย้าย Step ปัจจุบันและ Step ที่เหลือไปเครื่องอื่น"
+                        )
+                        with st.expander(transfer_title, expanded=False):
+                            if is_step_waiting and not current_step_item.get("started_at"):
+                                st.caption("คิวนี้ยังไม่เคย Start ระบบจะเปลี่ยนเฉพาะเครื่องปลายทาง โดยไม่สร้างเวลาพักหรือเปลี่ยนเวลา Step")
+                            transfer_options = [machine for machine in operator_machine_options if machine != selected_m]
+                            with st.form(key=f"transfer_step_form_{target_id}"):
+                                transfer_machine = st.selectbox(
+                                    "เลือกเครื่องปลายทาง", transfer_options,
+                                    key=f"transfer_machine_{target_id}"
+                                )
+                                confirm_transfer = st.checkbox(
+                                    "ยืนยันย้ายไปเครื่องที่เลือกด้านบน", key=f"confirm_transfer_{target_id}"
+                                )
+                                transfer_button_label = (
+                                    "🔁 ย้ายงานไปเครื่องอื่น"
+                                    if is_step_waiting and not current_step_item.get("started_at")
+                                    else "🔁 ย้าย Step ปัจจุบันและ Step ที่เหลือ"
+                                )
+                                transfer_submitted = st.form_submit_button(
+                                    transfer_button_label, type="secondary",
+                                    use_container_width=True
+                                )
+                            if transfer_submitted:
+                                if not confirm_transfer:
+                                    st.warning("กรุณาติ๊กยืนยันการย้ายเครื่องก่อน")
+                                else:
+                                    transfer_saved, transfer_error = move_work_order_with_timing(target_id, selected_m, transfer_machine, step_progress)
+                                    if transfer_saved:
+                                        log_job_event(
+                                            target_id, plan_code, drawing_code, transfer_machine, "Move Machine",
+                                            current_step_index + 1, current_step_name,
+                                            reason="ย้ายเครื่อง",
+                                            note=(
+                                                f"ย้ายงานจาก {selected_m} ไป {transfer_machine}"
+                                                if is_step_waiting and not current_step_item.get("started_at")
+                                                else f"ย้าย Step ปัจจุบันและ Step ที่เหลือจาก {selected_m} ไป {transfer_machine}"
+                                            ),
+                                            from_machine=selected_m, to_machine=transfer_machine
+                                        )
+                                        st.toast(f"ย้ายไป {transfer_machine} แล้ว กรุณา Start ต่อที่เครื่องใหม่", icon="🔁")
+                                        st.rerun()
+                                    else:
+                                        st.error("ย้ายเครื่องไม่สำเร็จ: " + transfer_error)
 
                     completed_step_seconds = sum(step_elapsed_seconds(item) for item in tracked_steps if item.get("finished_at"))
                     if is_step_finished:
