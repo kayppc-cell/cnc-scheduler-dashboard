@@ -10659,7 +10659,7 @@ def parse_tpc_excel(content):
                 col_number = 0
                 for letter in col:
                     col_number = col_number * 26 + ord(letter) - 64
-                relevant = address in ("D5", "D6") or row == 9 and 2 <= col_number <= 15 or row >= 10 and col_number >= 2
+                relevant = address in ("D5", "D6", "B7") or row == 9 and 2 <= col_number <= 15 or row >= 10 and col_number >= 2
                 if not relevant:
                     continue
                 if cell.find("m:f", ns) is not None:
@@ -10688,8 +10688,11 @@ def parse_tpc_excel(content):
         raise ValueError("อ่านไฟล์ไม่ได้ กรุณาบันทึกเป็น Excel .xlsx ด้วยฟอร์ม TPC") from exc
     expected_headers = ["Drawing *", "จำนวนชิ้น *"]
     for number in range(1, 7):
-        expected_headers.extend([f"เครื่อง Process {number}", f"เวลา P{number}\n(ชม.)"])
-    if [cells.get(f"{chr(66+i)}9", "").replace("\r\n", "\n") for i in range(14)] != expected_headers:
+        expected_headers.extend([f"เครื่อง Process {number}", f"เวลา P{number}\n(นาที)"])
+    actual_headers = [cells.get(f"{chr(66+i)}9", "").replace("\r\n", "\n") for i in range(14)]
+    if any("(ชม.)" in header for header in actual_headers) or not cells.get("B7", "").startswith("เวลาทุกช่องเป็นนาที"):
+        raise ValueError("กรุณาใช้แบบฟอร์ม Excel รุ่นหน่วยนาที ไฟล์เดิมหน่วยชั่วโมงต้องแปลงค่าก่อน ไม่เปลี่ยนเฉพาะหัวตาราง")
+    if actual_headers != expected_headers:
         raise ValueError("หัวตารางไม่ตรงแบบฟอร์ม TPC กรุณาอย่าย้าย/เปลี่ยนชื่อคอลัมน์")
     plan, material = cells.get("D5", ""), cells.get("D6", "")
     if not plan or len(plan) > 100 or len(material) > 100:
@@ -10699,7 +10702,7 @@ def parse_tpc_excel(content):
         try:
             parsed = Decimal(value)
         except InvalidOperation as exc:
-            raise ValueError(f"ช่อง {address}: ต้องเป็นตัวเลข เช่น 1.5 ไม่ใช้ 1:30") from exc
+            raise ValueError(f"ช่อง {address}: ต้องเป็นตัวเลขนาที เช่น 90 ไม่ใช้ 1:30") from exc
         if not parsed.is_finite():
             raise ValueError(f"ช่อง {address}: ตัวเลขไม่ถูกต้อง")
         return parsed
@@ -10716,16 +10719,16 @@ def parse_tpc_excel(content):
             raise ValueError(f"แถว {row}: จำนวนชิ้นต้องเป็นจำนวนเต็มบวก")
         stages, ended = [], False
         for i in range(6):
-            machine, hours = values[2+2*i:4+2*i]
-            if not machine and not hours:
+            machine, minutes_text = values[2+2*i:4+2*i]
+            if not machine and not minutes_text:
                 ended = True
                 continue
-            if ended or machine not in MACHINE_LIST or not hours:
+            if ended or machine not in MACHINE_LIST or not minutes_text:
                 raise ValueError(f"แถว {row} Process {i+1}: เลือกเครื่องและใส่เวลาให้ครบ เรียง Process โดยไม่เว้นช่อง")
-            hours = number(hours, f"{chr(69+2*i)}{row}")
-            if not Decimal('0.000001') <= hours <= 100000:
-                raise ValueError(f"แถว {row} Process {i+1}: เวลาต้องมากกว่า 0 และไม่เกิน 100,000 ชั่วโมง")
-            minutes = (hours * 60).quantize(Decimal('0.000001'))
+            minutes = number(minutes_text, f"{chr(69+2*i)}{row}")
+            if not Decimal('0.000001') <= minutes <= 6000000:
+                raise ValueError(f"แถว {row} Process {i+1}: เวลาต้องมากกว่า 0 และไม่เกิน 6,000,000 นาที")
+            minutes = minutes.quantize(Decimal('0.000001'))
             stages.append({"machine_name": machine, "minutes": float(minutes)})
         if not stages:
             raise ValueError(f"แถว {row}: ต้องมีอย่างน้อยหนึ่ง Process")
@@ -10760,7 +10763,7 @@ def render_tpc_excel_import():
     with st.expander("📥 นำเข้าใบสั่งผลิตจาก Excel — หนึ่งไฟล์ต่อหนึ่งเลขแผน", expanded=False):
         if not st.checkbox("เปิดนำเข้า Excel", key="excel_import_open"):
             return
-        st.caption("ใช้แท็บ ‘กรอกข้อมูล’ ของฟอร์ม TPC • สูงสุด 200 Drawing / ใบละ 6 Process • เวลารวมจำนวนชิ้นและ Setup แล้ว ไม่คูณจำนวนซ้ำ")
+        st.caption("ใช้ฟอร์มหน่วยนาที แท็บ ‘กรอกข้อมูล’ • เช่น 1 ชั่วโมง 30 นาที กรอก 90 • เวลารวมทุกชิ้นและ Setup แล้ว ไม่คูณจำนวนซ้ำ")
         uploaded = st.file_uploader("เลือกไฟล์ Excel ที่กรอกแล้ว (.xlsx)", type=["xlsx"], key="excel_import_file")
         if uploaded is None:
             return
@@ -10770,6 +10773,10 @@ def render_tpc_excel_import():
         if not state or state.get("file_hash") != file_hash:
             state = {"file_hash": file_hash, "request_key": str(uuid.uuid4())}
             st.session_state["_tpc_excel_import"] = state
+        if state.get("input_unit") != "minutes":
+            state.pop("preview", None)
+            state.pop("payload", None)
+            state["input_unit"] = "minutes"
         if state.get("preview") and (safe_int(state["preview"].get("import_version"), 0) < 2
                 or state["preview"].get("setup_minutes") != round(float(DEFAULT_SETUP_MINUTES), 6)):
             state.pop("preview", None)
@@ -10816,7 +10823,7 @@ def render_tpc_excel_import():
             st.warning("รายการที่ต้องตรวจสอบจะไม่นำเข้าและไม่เขียนทับ หากต้องการแก้งานเดิม ให้ใช้เมนูแก้ข้อมูลของงานนั้น")
         if preview.get("forecast"):
             st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "Process": r["process"],
-                "เครื่องจักร": r["machine_name"], "เวลารวม (ชม.)": round(float(r["minutes"])/60, 6),
+                "เครื่องจักร": r["machine_name"], "เวลารวม (นาที)": r["minutes"],
                 "Setup (นาที)": r["setup_minutes"], "เวลาผลิต (นาที)": r["program_minutes"],
                 "เริ่มคาดการณ์": flow_display_time(r["start_at"]), "จบคาดการณ์": flow_display_time(r["finish_at"])}
                 for r in preview["forecast"]]), hide_index=True, use_container_width=True)
