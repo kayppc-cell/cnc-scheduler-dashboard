@@ -4490,17 +4490,17 @@ def recovery_option_job_details(action, job_id, target, affected, records, befor
 
 def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time_factor=1.0,
                      extra_setup=0.0, external_return=None, chosen_job=0,
-                     scenario_limit=40, budget_seconds=12.0):
+                     scenario_limit=120, budget_seconds=12.0):
     """Bounded independent what-if scenarios. No API calls and no production writes."""
     import math
     started = tpc_auth_time.perf_counter()
-    if not 1 <= candidate_limit <= 8 or not 1 <= scenario_limit <= 40 or not 0 < budget_seconds <= 30:
+    if not 1 <= candidate_limit <= 30 or not 1 <= scenario_limit <= 120 or not 0 < budget_seconds <= 30:
         raise ValueError("ขอบเขตการวิเคราะห์ไม่ถูกต้อง")
     if not math.isfinite(time_factor) or not 0.5 <= time_factor <= 2 or not math.isfinite(extra_setup) or not 0 <= extra_setup <= 1440:
         raise ValueError("ตัวคูณเวลาหรือ Setup เพิ่มไม่ถูกต้อง")
     selected = {safe_str(value) for value in selected_plans if safe_str(value)}
-    if not selected or len(selected) > 3:
-        raise ValueError("เลือกครั้งละ 1–3 แผนเพื่อลดเวลาวิเคราะห์")
+    if not selected or len(selected) > 10:
+        raise ValueError("เลือกครั้งละ 1–10 แผนเพื่อลดเวลาวิเคราะห์")
     if external_return is not None and external_return <= now:
         raise ValueError("วันรับกลับจากผู้รับจ้างต้องอยู่หลังเวลาที่วิเคราะห์")
     source = recovery_prepare_snapshot(jobs, now)
@@ -4607,7 +4607,22 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
         requests_to_try.extend(("move", job_id, target) for target in alternatives)
         if external_return is not None:
             requests_to_try.append(("external", job_id, None))
+    # Try one alternative per selected queue before trying its second alternative.
+    # A larger request should not spend the whole budget on the first few jobs.
+    from itertools import zip_longest
+    requests_by_job = {}
+    scheduled_swaps = set()
+    for request in requests_to_try:
+        if request[0] == "swap":
+            pair = tuple(sorted((request[1], request[2])))
+            if pair in scheduled_swaps:
+                continue
+            scheduled_swaps.add(pair)
+        requests_by_job.setdefault(request[1], []).append(request)
+    requests_to_try = [request for batch in zip_longest(*requests_by_job.values()) for request in batch if request is not None]
     seen = set()
+    evaluated_jobs = set()
+    candidate_ids = {safe_int(row["ID"]) for row in candidates}
     tried = 0
     impacts_by_option = {}
     jobs_by_option = {}
@@ -4667,6 +4682,7 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
             assumption = "สมมติรับกลับครบพร้อมส่งตรวจ QC " + format_tpc_report_datetime(external_return) + "; ยังไม่รวมเวลาตรวจ QC/ส่งมอบหรือค่าใช้จ่าย และไม่ลบงานจริง"
         tried += 1
         after = recovery_forecast(scenario, now)
+        evaluated_jobs.update(candidate_ids.intersection(affected))
         new_finishes = rescue_plan_finishes(after)
         for external_plan, returned in extra_finish.items():
             if external_plan not in new_finishes:
@@ -4704,9 +4720,18 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
     proposals.sort(key=lambda item: item["_rank"])
     for item in proposals:
         item.pop("_rank")
+    coverage = []
+    for selected_plan in sorted(selected, key=lambda value: (due.get(value) or datetime.max, value)):
+        selected_ids = {safe_int(row["ID"]) for row in candidates if safe_str(row.get("แผนงาน")) == selected_plan}
+        coverage.append({"แผนงาน": selected_plan,
+                         "คิวเข้าเกณฑ์ทั้งหมด": sum(safe_str(row.get("แผนงาน")) == selected_plan for row in eligible),
+                         "คิวที่หยิบมาทดลอง": len(selected_ids), "คิวที่คำนวณแล้วอย่างน้อย 1 ทางเลือก": len(selected_ids & evaluated_jobs),
+                         "คิวที่หยิบมาแต่ยังไม่ได้คำนวณ": len(selected_ids - evaluated_jobs),
+                         "ทางเลือกที่แผนนี้เป็นแผนหลัก": sum(item["แผนหลัก"] == selected_plan for item in proposals)})
     return {"priorities": priorities, "workloads": workloads, "candidates": candidate_rows,
             "options": proposals, "impacts": impacts_by_option, "option_jobs": jobs_by_option, "skipped": list(dict.fromkeys(skipped)),
             "eligible_count": len(eligible), "scenario_count": tried, "quality_issues": quality_issues,
+            "candidate_count": len(candidates), "evaluated_candidate_count": len(evaluated_jobs), "coverage": coverage,
             "limited": limited, "as_of": now.strftime("%d/%m/%Y %H:%M:%S"),
             "seconds": round(tpc_auth_time.perf_counter()-started, 2)}
 
@@ -4726,9 +4751,10 @@ def render_plan_recovery_center(jobs, masters, summary):
         options.sort(key=lambda plan: (due.get(plan) or datetime.max, plan))
         now = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
         with st.form("recovery_analysis_form"):
-            plans = st.multiselect("แผนที่ต้องการช่วย (ครั้งละไม่เกิน 3 แผน)", options, default=options[:3],
+            plans = st.multiselect("แผนที่ต้องการช่วย (ครั้งละไม่เกิน 10 แผน)", options, default=options[:3],
                                    format_func=lambda plan: plan + " | กำหนด " + (format_tpc_report_datetime(due[plan]) if due.get(plan) else "ยังไม่ระบุ"))
-            count = st.selectbox("จำนวนคิวที่จะหยิบมาทดลองอัตโนมัติ", [3, 5, 8], index=1)
+            count = st.selectbox("จำนวนคิวรวมทุกแผนที่จะหยิบมาทดลองอัตโนมัติ", [3, 5, 8, 12, 20, 30], index=1)
+            st.caption("จำนวนคิวเป็นยอดรวมของแผนที่เลือก ไม่ใช่จำนวนต่อแผน ทดลองครั้งละ 1 ทางเลือกต่อคิววนกันไปก่อน และแสดงจำนวนที่คำนวณได้จริงด้านล่าง")
             job_options = [0] + [safe_int(row["ID"]) for row in jobs.to_dict("records") if safe_str(row.get("แผนงาน")) in options and recovery_unstarted_job(row)]
             labels = {safe_int(row["ID"]): f"{row.get('แผนงาน')} | {row.get('ชื่อ Drawing.')} | {row.get('เลือกเครื่องจักร')} | ID {safe_int(row['ID'])}" for row in jobs.to_dict("records")}
             chosen = st.selectbox("หรือเลือกคิวเองเพื่อเจาะจงวิเคราะห์", job_options, format_func=lambda value: "จัดอันดับคิวให้อัตโนมัติ" if value == 0 else labels[value])
@@ -4743,7 +4769,7 @@ def render_plan_recovery_center(jobs, masters, summary):
             submitted = st.form_submit_button("🔎 วิเคราะห์และจัดอันดับทางเลือก", type="primary", use_container_width=True)
         settings = (plans, count, chosen, factor, setup, external, str(return_day), str(return_time))
         # Compute the signature only after explicitly opening this admin tool.
-        signature = hashlib.sha256(("recovery_job_details_v2|" + jobs.to_json(date_format="iso", default_handler=str) + masters.to_json(date_format="iso", default_handler=str)
+        signature = hashlib.sha256(("recovery_scope_v3|" + jobs.to_json(date_format="iso", default_handler=str) + masters.to_json(date_format="iso", default_handler=str)
                                     + repr(calendar_changes()) + repr(settings)).encode()).hexdigest()
         if submitted:
             try:
@@ -4762,6 +4788,9 @@ def render_plan_recovery_center(jobs, masters, summary):
             return
         result = saved["result"]
         st.caption(f"ฐานจำลอง ณ {format_tpc_report_datetime(result['as_of'])} • คำนวณ {result['scenario_count']} ทางเลือกใน {result['seconds']:.2f} วินาที • ไม่มีการเขียนฐานข้อมูล")
+        st.info(f"หยิบมา {result['candidate_count']} คิว จากคิวเข้าเกณฑ์ {result['eligible_count']} คิว • คำนวณแล้วอย่างน้อย 1 ทางเลือก {result['evaluated_candidate_count']} คิว • แต่ละคิวยังอาจมีทางเลือกอื่นที่ไม่ได้ทดลอง")
+        with st.expander("ตรวจว่าทดลองครอบคลุมแต่ละแผนแค่ไหน", expanded=False):
+            st.dataframe(pd.DataFrame(result["coverage"]), hide_index=True, use_container_width=True)
         st.markdown("**1. แผนที่ควรตรวจตามกำหนด Production**")
         st.dataframe(format_tpc_report_table(pd.DataFrame(result["priorities"])), hide_index=True, use_container_width=True)
         if result["quality_issues"]:
@@ -4801,7 +4830,7 @@ def render_plan_recovery_center(jobs, masters, summary):
         else:
             st.info("ยังไม่มีทางเลือกที่วิเคราะห์ได้ ลองเลือกคิวเองหรือตรวจ Process ที่มีประวัติเริ่มและข้อมูลไม่ครบ")
         if result["limited"]:
-            st.warning("วิเคราะห์เฉพาะบางคิวและเครื่องทดแทนสูงสุด 2 เครื่องต่อคิว จำกัด 40 ทางเลือกและเวลาคำนวณประมาณ 12 วินาที ผลนี้ยังไม่ครอบคลุมทุกทางเลือก ลองเจาะจงคิวแล้ววิเคราะห์เพิ่มได้")
+            st.warning("วิเคราะห์เฉพาะบางคิวและเครื่องทดแทนสูงสุด 2 เครื่องต่อคิว จำกัด 120 ทางเลือกและเวลาคำนวณประมาณ 12 วินาที ตรวจจำนวนคิวที่คำนวณแล้วด้านบน ผลนี้ยังไม่ครอบคลุมทุกทางเลือก ลองลดจำนวนแผนหรือเจาะจงคิวแล้ววิเคราะห์เพิ่มได้")
         st.caption(f"คิวที่เข้าเกณฑ์ในแผนที่เลือก {result['eligible_count']} คิว; ไม่ย้ายหรือสลับงานที่เริ่มแล้ว/มีประวัติเวลา")
         for message in result["skipped"][:8]:
             st.warning(message)
