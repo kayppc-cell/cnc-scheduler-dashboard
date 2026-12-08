@@ -10749,6 +10749,8 @@ def excel_import_command(action, payload):
         raise ValueError("ยังยืนยันผลจากฐานข้อมูลไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ") from exc
     if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
         raise ValueError(result.get("message", "นำเข้าไม่สำเร็จ") if isinstance(result, dict) else "คำตอบจากฐานข้อมูลไม่ถูกต้อง")
+    if action == "preview" and safe_int(result.get("import_version"), 0) < 2:
+        raise ValueError("กรุณารัน TPC_Excel_Import_Setup.sql รุ่นล่าสุดที่แยก Setup ก่อนนำเข้า")
     return result
 
 
@@ -10768,6 +10770,9 @@ def render_tpc_excel_import():
         if not state or state.get("file_hash") != file_hash:
             state = {"file_hash": file_hash, "request_key": str(uuid.uuid4())}
             st.session_state["_tpc_excel_import"] = state
+        if state.get("preview") and (safe_int(state["preview"].get("import_version"), 0) < 2
+                or state["preview"].get("setup_minutes") != round(float(DEFAULT_SETUP_MINUTES), 6)):
+            state.pop("preview", None)
         if state.get("receipt"):
             result = state["receipt"]
             st.success(f"นำเข้าแผน {result['plan_code']} สำเร็จ {result['new_count']} Drawing • ข้ามงานเก่า {result['same_count']} • ยังไม่นำเข้ารายการขัดแย้ง {result['conflict_count']}")
@@ -10791,6 +10796,7 @@ def render_tpc_excel_import():
             state.pop("preview", None)
             try:
                 parsed = parse_tpc_excel(content)
+                parsed["setup_minutes"] = float(DEFAULT_SETUP_MINUTES)
                 result = excel_import_command("preview", parsed)
                 state["payload"], state["preview"] = parsed, result
                 state.pop("uncertain", None)
@@ -10802,6 +10808,7 @@ def render_tpc_excel_import():
             return
         st.markdown(f"**แผน {preview['plan_code']} — งานใหม่ {preview['new_count']} / งานเก่าข้าม {preview['same_count']} / ต้องตรวจสอบ {preview['conflict_count']} Drawing**")
         st.caption(f"QC หลังผลิตครบ: {preview['qc_assignee']} • แผนตรวจ {preview['qc_minutes']} นาที • ลำดับงานใหม่ตามแถว Excel")
+        st.caption(f"Setup ตาม TPC {preview['setup_minutes']:g} นาทีต่อ Process — แยกจากเวลารวมใน Excel ไม่บวกเพิ่ม")
         st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "จำนวน": r["qty"],
             "Process": len(r["stages"]), "ผลตรวจ": {"new": "🟢 งานใหม่", "same": "ข้ามงานเก่า", "conflict": "⚠️ ต้องตรวจสอบ"}[r["kind"]],
             "รายละเอียด": r["reason"]} for r in preview["rows"]]), hide_index=True, use_container_width=True)
@@ -10810,6 +10817,7 @@ def render_tpc_excel_import():
         if preview.get("forecast"):
             st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "Process": r["process"],
                 "เครื่องจักร": r["machine_name"], "เวลารวม (ชม.)": round(float(r["minutes"])/60, 6),
+                "Setup (นาที)": r["setup_minutes"], "เวลาผลิต (นาที)": r["program_minutes"],
                 "เริ่มคาดการณ์": flow_display_time(r["start_at"]), "จบคาดการณ์": flow_display_time(r["finish_at"])}
                 for r in preview["forecast"]]), hide_index=True, use_container_width=True)
         st.caption("เวลาคาดการณ์ตามคิวและปฏิทินปัจจุบัน อาจเปลี่ยนเมื่อมีการทำงานหรือเพิ่มคิว • ไม่ Start อัตโนมัติ • Process ถัดไปรอขั้นก่อนหน้าจบ")
