@@ -4490,8 +4490,8 @@ def recovery_option_job_details(action, job_id, target, affected, records, befor
 
 def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time_factor=1.0,
                      extra_setup=0.0, external_return=None, chosen_job=0,
-                     scenario_limit=120, budget_seconds=12.0):
-    """Bounded independent what-if scenarios. No API calls and no production writes."""
+                     scenario_limit=120, budget_seconds=12.0, apply_snapshot=None):
+    """Bounded independent scenarios; a supplied snapshot binds each result to exact write inputs."""
     import math
     started = tpc_auth_time.perf_counter()
     if not 1 <= candidate_limit <= 30 or not 1 <= scenario_limit <= 120 or not 0 < budget_seconds <= 30:
@@ -4504,6 +4504,8 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
     if external_return is not None and external_return <= now:
         raise ValueError("วันรับกลับจากผู้รับจ้างต้องอยู่หลังเวลาที่วิเคราะห์")
     source = recovery_prepare_snapshot(jobs, now)
+    if apply_snapshot is not None:
+        source = recovery_jobs_from_raw(apply_snapshot["jobs"])
     records = {safe_int(row["ID"]): row for row in source.to_dict("records")}
     before = recovery_forecast(source, now)
     old_finishes = rescue_plan_finishes(before)
@@ -4682,7 +4684,18 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
             label = f"ส่งจ้าง Drawing {safe_str(row.get('ชื่อ Drawing.'))} ทั้ง {len(affected)} Process ที่เหลือ"
             assumption = "สมมติรับกลับครบพร้อมส่งตรวจ QC " + format_tpc_report_datetime(external_return) + "; ยังไม่รวมเวลาตรวจ QC/ส่งมอบหรือค่าใช้จ่าย และไม่ลบงานจริง"
         tried += 1
-        after = recovery_forecast(scenario, now)
+        if apply_snapshot is None:
+            after = recovery_forecast(scenario, now)
+        else:
+            spec = {"action": action, "job_id": job_id, "target": target, "affected": affected,
+                    "time_factor": time_factor, "extra_setup": extra_setup,
+                    "external_return": external_return.isoformat() if external_return is not None else None}
+            try:
+                bound = recovery_prepare_apply(apply_snapshot, spec, before_chain=before, include_chain=True)
+                after = bound["_chain"]
+            except (ValueError, TypeError, KeyError) as exc:
+                skipped.append(f"{recovery_job_display(row)}: {exc}")
+                continue
         evaluated_jobs.update(candidate_ids.intersection(affected))
         new_finishes = rescue_plan_finishes(after)
         for external_plan, returned in extra_finish.items():
@@ -4810,7 +4823,7 @@ def recovery_command(action, data=None):
     raise requests.RequestException("ยังยืนยันผลการบันทึกไม่ได้ กรุณาตรวจสถานะคำสั่งก่อนทำรายการอื่น")
 
 
-def recovery_prepare_apply(snapshot, specification):
+def recovery_prepare_apply(snapshot, specification, before_chain=None, include_chain=False, patches_only=False):
     """Build a persistable proposal from fresh source rows; forecast the exact written inputs."""
     import copy
     import math
@@ -4826,7 +4839,8 @@ def recovery_prepare_apply(snapshot, specification):
     if action not in ("swap", "move", "external") or row is None or not recovery_unstarted_job(row):
         raise ValueError("ทางเลือกไม่ครบ หรืองานเริ่มแล้ว/มีประวัติเวลา กรุณาจำลองใหม่")
     # Validate the complete source exactly as the simulator does, without persisting its global horizon.
-    recovery_prepare_snapshot(source, now)
+    if before_chain is None and not patches_only:
+        recovery_prepare_snapshot(source, now)
     scenario = source.copy(deep=True)
     for field in ("Setup (น.)", "Basic (น.)", "โปรแกรม (น.)"):
         if field in scenario:
@@ -4894,7 +4908,12 @@ def recovery_prepare_apply(snapshot, specification):
             if action == "move" and rid == job_id:
                 payload.update(machine_name=target, setup_mins=float(current["Setup (น.)"]), basic_hrs=float(current["Basic (น.)"]), prog_hrs=float(current["โปรแกรม (น.)"]))
             patches.append({"id": rid, "payload": payload})
-    before = recovery_forecast(source, now)
+    spec["affected"] = affected
+    prepared = {"request_key": str(uuid.uuid4()), "expected_digest": snapshot["digest"], "preview_at": snapshot["preview_at"],
+                "spec": spec, "patches": patches}
+    if patches_only:
+        return prepared
+    before = before_chain if isinstance(before_chain, pd.DataFrame) else recovery_forecast(source, now)
     after = recovery_forecast(scenario, now)
     # Refuse a malformed route before there is any write.
     for frame in (before, after):
@@ -4915,13 +4934,14 @@ def recovery_prepare_apply(snapshot, specification):
     detail = recovery_option_job_details(action, job_id, target, affected, records,
         {safe_int(value["ID"]): value for value in before.to_dict("records")}, after, recovery_waiting_positions(before),
         first_valid_datetime(spec.get("external_return")))
-    spec["affected"] = affected
-    return {"request_key": str(uuid.uuid4()), "expected_digest": snapshot["digest"], "preview_at": snapshot["preview_at"],
-            "spec": spec, "patches": patches, "title": detail["title"], "jobs": detail["jobs"], "impacts": impacts}
+    prepared.update(title=detail["title"], jobs=detail["jobs"], impacts=impacts)
+    if include_chain:
+        prepared["_chain"] = after
+    return prepared
 
 
 def recovery_rerun_panel():
-    """Keep confirmation feedback local; the next-analysis button reloads the full report."""
+    """Refresh the active Project Master fragment, including graphs and the recovery panel."""
     from streamlit.errors import StreamlitAPIException
     try:
         st.rerun(scope="fragment")
@@ -4933,9 +4953,11 @@ def recovery_finish_apply(result):
     if result.get("committed") is not True:
         raise requests.RequestException("ยังยืนยันผลการบันทึกไม่ได้")
     st.session_state["recovery_apply_receipt"] = result
+    st.session_state["recovery_reopen_requested"] = True
     for key in ("recovery_apply_pending", "recovery_apply_preview", "recovery_analysis", "external_pending_orders"):
         st.session_state.pop(key, None)
     clear_shop_work_caches()
+    fetch_calendar_changes.clear()
     recovery_rerun_panel()
 
 
@@ -4947,17 +4969,12 @@ def render_recovery_apply_receipt():
     receipt = st.session_state.get("recovery_apply_receipt")
     if receipt:
         st.success("บันทึกทางเลือกแล้ว: " + safe_str(receipt.get("title")))
-        st.caption("บันทึกทั้งชุดพร้อมประวัติแล้ว กล่องนี้แสดงผลทันทีโดยไม่โหลดกราฟทั้งหน้าซ้ำ กดปุ่มด้านล่างเพื่ออัปเดตกราฟและคิวล่าสุดก่อนวิเคราะห์ต่อ")
+        st.caption("บันทึกทั้งชุดพร้อมประวัติแล้ว ระบบโหลดกราฟและคิวล่าสุดให้อัตโนมัติ เลือกแผนและกดวิเคราะห์ต่อได้ด้านล่าง")
         command_seconds = receipt.get("_client_command_seconds")
         if isinstance(command_seconds, (int, float)):
             st.caption(f"เวลารอคำสั่งยืนยันรวมเครือข่าย {command_seconds:.2f} วินาที • ไม่รวมเวลาโหลดกราฟทั้งหน้า")
         st.button("✓ ยืนยันปรับจริงแล้ว", disabled=True, use_container_width=True, key="recovery_apply_done")
-        if st.button("อัปเดตกราฟและเริ่มวิเคราะห์รายการถัดไป", key="recovery_apply_next"):
-            st.session_state.pop("recovery_apply_receipt", None)
-            st.session_state.pop("recovery_impact_option", None)
-            st.session_state["recovery_open"] = True
-            st.rerun(scope="app")
-        return True
+        return False
     pending = st.session_state.get("recovery_apply_pending")
     if pending:
         st.warning("ยังตรวจผลคำสั่งล่าสุดไม่ได้ ระบบระงับการส่งซ้ำไว้ก่อน กดตรวจสถานะคำสั่งนี้")
@@ -4983,36 +5000,29 @@ def render_recovery_apply(result, selected_option, analysis):
     if spec is None:
         st.warning("ผลจำลองรุ่นเดิม กรุณากดวิเคราะห์ใหม่ก่อนยืนยัน")
         return
-    token = hashlib.sha256((analysis["signature"] + selected_option).encode()).hexdigest()[:16]
-    st.markdown("**5. ยืนยันใช้ทางเลือกที่เลือก**")
-    st.caption("ใช้เพียงทางเลือกนี้หนึ่งรายการ ตรวจคิวล่าสุดและผลที่จะบันทึกก่อนยืนยัน ไม่รวมผลจากแถวอื่น")
-    if st.button("ตรวจคิวล่าสุดและเตรียมยืนยันทางเลือกนี้", key="recovery_apply_prepare_" + token, use_container_width=True):
-        st.session_state.pop("recovery_apply_preview", None)
-        try:
-            with st.spinner("กำลังตรวจข้อมูลล่าสุดและคำนวณชุดที่จะบันทึก"):
-                snapshot = recovery_command("snapshot")
-                changes = tuple(sorted((date.fromisoformat(value["effective_date"]), value["mode"]) for value in snapshot["calendar"]))
-                actual = recovery_data_fingerprint(recovery_jobs_from_raw(snapshot["jobs"]), pd.DataFrame(snapshot["masters"]), changes)
-                if actual != analysis.get("base_fingerprint"):
-                    raise ValueError("คิว แผน หรือกะเปลี่ยนจากฐานจำลองแล้ว กรุณาอัปเดตข้อมูลรายงานและจำลองใหม่")
-                if (get_bangkok_now().replace(tzinfo=None) - first_valid_datetime(result["as_of"])).total_seconds() > 600:
-                    raise ValueError("ผลจำลองเกิน 10 นาที กรุณาจำลองใหม่ก่อนยืนยัน")
-                preview = recovery_prepare_apply(snapshot, spec)
-                st.session_state["recovery_apply_preview"] = {"token": token, **preview}
-        except (ValueError, TypeError, KeyError, requests.RequestException) as exc:
-            st.error("ยังเตรียมยืนยันไม่ได้: " + str(exc))
+    snapshot = analysis.get("snapshot")
+    if not snapshot:
+        st.warning("กรุณากดวิเคราะห์ใหม่เพื่อใช้ข้อมูลล่าสุดและยืนยันจากผลชุดเดียวกัน")
+        return
+    stamp = first_valid_datetime(snapshot.get("preview_at"))
+    if stamp is None or (get_bangkok_now().replace(tzinfo=None) - stamp).total_seconds() > 300:
+        st.warning("ผลวิเคราะห์เกิน 5 นาทีแล้ว กรุณากดวิเคราะห์ใหม่ก่อนยืนยัน")
+        return
+    token = hashlib.sha256((analysis["signature"] + snapshot["digest"] + selected_option).encode()).hexdigest()[:16]
     preview = st.session_state.get("recovery_apply_preview", {})
     if preview.get("token") != token:
-        return
-    st.info("ชุดที่จะบันทึก: " + preview["title"])
-    st.caption("คำนวณใหม่จากคิวล่าสุด ณ " + format_tpc_report_datetime(preview["preview_at"]) +
-               " • ผลด้านล่างเป็นฐานยืนยัน อาจต่างจากผลทดลองเพราะเวลาผ่านไปและขยับเวลาเฉพาะคิวรอของเครื่องที่เกี่ยวข้อง • ใช้ได้ 5 นาที")
-    st.dataframe(format_tpc_report_table(pd.DataFrame(preview["jobs"])), hide_index=True, use_container_width=True)
-    st.dataframe(format_tpc_report_table(pd.DataFrame(preview["impacts"])), hide_index=True, use_container_width=True)
-    st.caption(f"แก้คิวรอในเครื่องที่เกี่ยวข้อง {len(preview['patches'])} รายการ โดยคง ID, Baseline, สถานะ และเวลา Start/พัก/Finish เดิม" if spec["action"] != "external"
-               else "ส่งจ้างทุก Process ผลิตที่เหลือตามรายการ คง QC ไว้ รอรับกลับครบก่อนขึ้นคิวตรวจ")
+        try:
+            # Rebuild only the write inputs from the same snapshot. No API or second forecast.
+            preview = recovery_prepare_apply(snapshot, spec, patches_only=True)
+            preview.update(token=token, title=result["option_jobs"][selected_option]["title"],
+                           impacts=result["impacts"][selected_option])
+            st.session_state["recovery_apply_preview"] = preview
+        except (ValueError, TypeError, KeyError) as exc:
+            st.error("ยังยืนยันทางเลือกนี้ไม่ได้: " + str(exc))
+            return
+    st.markdown("**5. ยืนยันทางเลือกที่เลือก**")
+    st.caption("บันทึกตามผลวิเคราะห์ชุดที่แสดงด้านบน และอัปเดตกราฟกับคิวให้อัตโนมัติ • ใช้ผลวิเคราะห์ได้ 5 นาที")
     with st.form("recovery_apply_confirm_" + preview["request_key"]):
-        reason = st.text_input("เหตุผลการเลือกทางเลือกนี้ *")
         vendor, sent, note = "", None, ""
         if spec["action"] == "external":
             vendor = st.text_input("ผู้รับจ้าง / บริษัทภายนอก *")
@@ -5021,17 +5031,17 @@ def render_recovery_apply(result, selected_option, analysis):
             sent = datetime.combine(left.date_input("วันที่ส่งออกจริง", current.date(), format="DD/MM/YYYY"), right.time_input("เวลาส่งออกจริง", current.time()))
             note = st.text_area("หมายเหตุ / ขอบเขตงานที่ส่งจ้าง")
             st.caption("คาดรับกลับ " + format_tpc_report_datetime(spec.get("external_return")) + " เป็นสมมติฐาน ต้องรับกลับผ่านเมนูงานจ้างภายนอกจริงก่อนส่ง QC")
-        confirm = st.checkbox("ตรวจงานทั้งสองฝั่ง ผลต่อแผนอื่น และยืนยันใช้ทางเลือกนี้แล้ว")
-        capable = st.checkbox("ตรวจเครื่อง Tool Fixture โปรแกรม และผู้ปฏิบัติงานแล้วว่าใช้แทนกันได้") if spec["action"] == "move" else True
-        submit = st.form_submit_button("✅ ยืนยันปรับจริงตามทางเลือกนี้", type="primary", use_container_width=True)
+        if spec["action"] == "move":
+            st.caption("ก่อนยืนยันย้ายเครื่อง โปรดตรวจว่าเครื่อง Tool Fixture โปรแกรม และผู้ปฏิบัติงานใช้แทนกันได้")
+        submit = st.form_submit_button("✅ ยืนยันและอัปเดตแผน", type="primary", use_container_width=True)
     if not submit:
         return
-    if not confirm or not capable or not reason.strip() or (spec["action"] == "external" and not vendor.strip()):
-        st.warning("กรุณาระบุข้อมูลและติ๊กยืนยันให้ครบก่อนบันทึก")
+    if spec["action"] == "external" and not vendor.strip():
+        st.warning("กรุณาระบุผู้รับจ้างก่อนยืนยันส่งจ้าง")
         return
     payload = {key: preview[key] for key in ("request_key", "expected_digest", "preview_at", "spec", "patches", "title")}
     payload["impact_summary"] = json.loads(pd.DataFrame(preview["impacts"]).to_json(orient="records", date_format="iso"))
-    payload.update(actor=safe_str(st.session_state.get("username"), "Admin"), reason=reason.strip(), vendor=vendor.strip(), sent_at=sent.isoformat() if sent else None, note=note.strip())
+    payload.update(actor=safe_str(st.session_state.get("username"), "Admin"), reason="ปรับตามทางเลือกที่ Admin ยืนยันผ่านผู้ช่วยกู้แผน", vendor=vendor.strip(), sent_at=sent.isoformat() if sent else None, note=note.strip())
     st.session_state["recovery_apply_pending"] = payload
     try:
         with st.spinner("กำลังบันทึกทางเลือกทั้งชุดและตรวจผล กรุณารอคำตอบ"):
@@ -5040,16 +5050,19 @@ def render_recovery_apply(result, selected_option, analysis):
     except ValueError as exc:
         st.session_state.pop("recovery_apply_pending", None)
         st.session_state.pop("recovery_apply_preview", None)
+        st.session_state.pop("recovery_analysis", None)
         st.session_state["recovery_apply_error"] = "ไม่บันทึกทางเลือก: " + str(exc)
         recovery_rerun_panel()
     except requests.RequestException:
         recovery_rerun_panel()
 
 
-@st.fragment
 def render_plan_recovery_center(jobs, masters, summary):
     if not admin_dashboard_machine_transfer_allowed():
         return
+    if st.session_state.pop("recovery_reopen_requested", False):
+        st.session_state["recovery_open"] = True
+        st.session_state.pop("recovery_impact_option", None)
     show_notice = any(st.session_state.get(key) for key in ("recovery_apply_receipt", "recovery_apply_pending", "recovery_apply_error"))
     with st.expander("🧭 ผู้ช่วยวิเคราะห์กู้แผน — จำลองก่อนปรับจริง",
                      expanded=bool(show_notice or st.session_state.get("recovery_open"))):
@@ -5081,28 +5094,39 @@ def render_plan_recovery_center(jobs, masters, summary):
             left, right = st.columns(2)
             return_day = left.date_input("วันรับกลับจากผู้รับจ้างที่ใช้สมมติ", (now + timedelta(days=7)).date(), format="DD/MM/YYYY")
             return_time = right.time_input("เวลารับกลับที่ใช้สมมติ", dtime(8, 30))
-            st.caption("วันรับกลับเป็นค่าที่ผู้วางแผนระบุ ต้องยืนยันกับผู้รับจ้าง การวิเคราะห์ไม่รวมเวลาตรวจ QC/ส่งมอบ; เริ่มคิวรอไม่ก่อนเวลาวิเคราะห์ จึงอาจต่างจากกราฟที่ยังมีเวลาเก่า")
+            st.caption("วันรับกลับเป็นค่าที่ผู้วางแผนระบุ ต้องยืนยันกับผู้รับจ้าง การวิเคราะห์ไม่รวมเวลาตรวจ QC/ส่งมอบ และใช้คิวกับกติกาเวลาชุดเดียวกับที่จะบันทึกจริง")
             submitted = st.form_submit_button("🔎 วิเคราะห์และจัดอันดับทางเลือก", type="primary", use_container_width=True)
         settings = (plans, count, chosen, factor, setup, external, str(return_day), str(return_time))
-        # Compute the signature only after explicitly opening this admin tool.
-        signature = hashlib.sha256(("recovery_apply_v4|" + jobs.to_json(date_format="iso", default_handler=str) + masters.to_json(date_format="iso", default_handler=str)
-                                    + repr(calendar_changes()) + repr(settings)).encode()).hexdigest()
+        # Bind results to a direct, uncached server snapshot read on each explicit analysis.
+        signature = hashlib.sha256(("recovery_bound_v5|" + repr(settings)).encode()).hexdigest()
         if submitted:
+            st.session_state.pop("recovery_apply_preview", None)
+            st.session_state.pop("recovery_apply_receipt", None)
             try:
-                with st.spinner("กำลังเทียบคิวทั้งระบบ เฉพาะทางเลือกในขอบเขตที่เลือก"):
-                    result = recovery_analyze(jobs, masters, plans, now, int(count), float(factor), float(setup),
-                                              datetime.combine(return_day, return_time) if external else None, chosen)
-                st.session_state["recovery_analysis"] = {"signature": signature, "result": result,
-                    "base_fingerprint": recovery_data_fingerprint(jobs, masters, calendar_changes())}
-                st.session_state.pop("recovery_apply_preview", None)
-            except (ValueError, TypeError, KeyError) as exc:
+                with st.spinner("กำลังอ่านข้อมูลล่าสุดและวิเคราะห์ทางเลือก"):
+                    snapshot = recovery_command("snapshot")
+                    live_jobs = recovery_jobs_from_raw(snapshot["jobs"])
+                    live_masters = pd.DataFrame(snapshot["masters"])
+                    live_now = first_valid_datetime(snapshot["preview_at"])
+                    if live_now is None:
+                        raise ValueError("เวลาอ่านข้อมูลล่าสุดไม่ครบ")
+                    changes = tuple(sorted((date.fromisoformat(row["effective_date"]), row["mode"]) for row in snapshot["calendar"]))
+                    calendar_token = _calendar_preview.set(changes)
+                    try:
+                        result = recovery_analyze(live_jobs, live_masters, plans, live_now, int(count), float(factor), float(setup),
+                                                  datetime.combine(return_day, return_time) if external else None, chosen,
+                                                  apply_snapshot=snapshot)
+                    finally:
+                        _calendar_preview.reset(calendar_token)
+                st.session_state["recovery_analysis"] = {"signature": signature, "result": result, "snapshot": snapshot}
+            except (ValueError, TypeError, KeyError, requests.RequestException) as exc:
                 st.session_state.pop("recovery_analysis", None)
                 st.error("ยังวิเคราะห์ไม่ได้: " + str(exc))
         saved = st.session_state.get("recovery_analysis", {})
         if not saved:
             return
         if saved.get("signature") != signature:
-            st.warning("ข้อมูลคิว กะ หรือเงื่อนไขเปลี่ยนแล้ว กดวิเคราะห์ใหม่ก่อนใช้ผลนี้")
+            st.warning("เงื่อนไขวิเคราะห์เปลี่ยนแล้ว กดวิเคราะห์ใหม่ก่อนใช้ผลนี้")
             return
         result = saved["result"]
         st.caption(f"ฐานจำลอง ณ {format_tpc_report_datetime(result['as_of'])} • คำนวณ {result['scenario_count']} ทางเลือกใน {result['seconds']:.2f} วินาที • ไม่มีการเขียนฐานข้อมูล")
@@ -5141,7 +5165,7 @@ def render_plan_recovery_center(jobs, masters, summary):
                                            format_func=lambda key: f"{numbers[key]}. {result['option_jobs'][key]['title']}", key="recovery_impact_option")
             selected_details = result["option_jobs"][selected_option]
             st.info(selected_details["title"])
-            st.caption("ลำดับคิวรอนับเฉพาะงานรอบนเครื่องนั้น ไม่รวมงานกำลังผลิต/พักงาน ไม่ใช่เลข Process; แสดงลำดับจากผลจำลองหลังตรวจเส้นทางแล้ว หากติด Process ก่อนหน้า ลำดับอาจไม่ตรงตำแหน่งที่ลองสลับ")
+            st.caption("คิวรอก่อน/หลังนับเฉพาะงานรอผลิต ผลนี้ใช้ข้อมูลล่าสุดที่อ่านตอนกดวิเคราะห์ และเป็นชุดเดียวกับที่จะยืนยันบันทึก หากคิวเปลี่ยนหลังวิเคราะห์ระบบจะหยุดก่อนบันทึก")
             st.dataframe(format_tpc_report_table(pd.DataFrame(selected_details["jobs"])), hide_index=True, use_container_width=True)
             st.markdown("**ผลต่อวันจบแต่ละแผน**")
             st.dataframe(format_tpc_report_table(pd.DataFrame(result["impacts"][selected_option])), hide_index=True, use_container_width=True)
@@ -5153,7 +5177,7 @@ def render_plan_recovery_center(jobs, masters, summary):
         st.caption(f"คิวที่เข้าเกณฑ์ในแผนที่เลือก {result['eligible_count']} คิว; ไม่ย้ายหรือสลับงานที่เริ่มแล้ว/มีประวัติเวลา")
         for message in result["skipped"][:8]:
             st.warning(message)
-        st.caption("การวิเคราะห์ยังไม่บันทึกจริง ใช้ข้อ 5 เพื่อตรวจและยืนยันเพียงหนึ่งทางเลือก หลังบันทึกต้องจำลองใหม่ก่อนเลือกรายการถัดไป")
+        st.caption("เลือกทางเลือกแล้วกดยืนยันในข้อ 5 ได้เลย หลังบันทึกระบบอัปเดตกราฟและคิวให้อัตโนมัติ ก่อนปรับรายการถัดไปให้กดวิเคราะห์จากข้อมูลล่าสุดอีกครั้ง")
 
 
 def build_project_graph_details_table(summary):
@@ -5251,6 +5275,18 @@ def render_missing_finish_filter(missing):
         st.download_button("📥 ดาวน์โหลดรายการที่กรอง (CSV)", data=shown.to_csv(index=False).encode("utf-8-sig"),
                            file_name="TPC_Missing_Finish.csv", mime="text/csv", key="missing_finish_download")
         st.info("ตรวจประวัติและยืนยันเวลาจบจริงจากหน้างานก่อนแก้ข้อมูล อย่าใช้วันจบคาดการณ์แทน Finish จริง")
+
+
+@st.fragment
+def render_dashboard_project_master_fragment():
+    """Refresh only Project Master after confirmation, using a fresh cached source snapshot."""
+    role = st.session_state.get("user_role")
+    if st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน" or role not in ("admin", "viewer"):
+        st.rerun(scope="app")
+        return
+    refresh_work_calendar()
+    _, calc = dashboard_fragment_snapshot()
+    render_project_master_dashboard(calc, role == "admin")
 
 
 def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_only=False, precomputed_chain=None):
@@ -15301,7 +15337,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 key="dashboard_subview", disabled=dashboard_table_has_unsaved_edits()
             )
             if dashboard_subview == project_master_label:
-                render_project_master_dashboard(calc_df, is_admin)
+                render_dashboard_project_master_fragment()
                 st.stop()
 
             st.markdown("### 🎯 แผงสรุปภาพรวมและจุดวิกฤตการผลิต (Executive Overview)")
