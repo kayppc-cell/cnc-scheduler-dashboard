@@ -4750,6 +4750,14 @@ def recovery_jobs_from_raw(rows):
              "prog_hrs": "โปรแกรม (น.)", "step_progress": "ติดตาม Step",
              "baseline_ready_at": "กำหนดพร้อมขึ้นงาน (Baseline)", "baseline_finish_at": "เวลาจบ Baseline"}
     frame = pd.DataFrame(rows).rename(columns=names)
+    # Pandas 3 infers ISO date strings as strict StringDtype. The scheduler writes
+    # Timestamp values into these columns, so parse using TPC's existing wall-clock
+    # convention and explicitly keep object storage (including all-missing columns).
+    for column in ("วัน-เวลาขึ้นงาน", "เริ่มจริง", "เสร็จจริง", "เริ่มพักจริง",
+                   "กำหนดพร้อมขึ้นงาน (Baseline)", "เวลาจบ Baseline"):
+        if column in frame:
+            frame[column] = pd.Series([first_valid_datetime(value) for value in frame[column]],
+                                      index=frame.index, dtype=object)
     if "สถานะงาน" in frame:
         frame["สถานะงาน"] = frame["สถานะงาน"].map(normalize_status)
     return frame
