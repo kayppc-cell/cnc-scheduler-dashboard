@@ -4789,8 +4789,10 @@ def recovery_command(action, data=None):
     """Dedicated transaction only. Never fall back to individual REST writes or retry."""
     if not admin_dashboard_machine_transfer_allowed():
         raise ValueError("เฉพาะ Admin ในแดชบอร์ดที่ยืนยันทางเลือกได้")
+    command_started = tpc_auth_time.perf_counter()
     response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/rpc/tpc_recovery_command",
                              headers=flow_api_headers(write=True), json={"p_action": action, "p_data": data or {}}, timeout=30)
+    command_seconds = tpc_auth_time.perf_counter() - command_started
     try:
         result = response.json()
     except ValueError:
@@ -4798,6 +4800,8 @@ def recovery_command(action, data=None):
     if response.status_code == 200 and isinstance(result, dict) and result.get("ok") is True:
         if result.get("committed") is True and result.get("request_key") != (data or {}).get("request_key"):
             raise requests.RequestException("รหัสผลบันทึกไม่ตรงคำสั่ง กรุณาตรวจสถานะก่อนทำรายการอื่น")
+        if action == "commit" and result.get("committed") is True:
+            result["_client_command_seconds"] = round(command_seconds, 3)
         return result
     if response.status_code == 404 and isinstance(result, dict) and result.get("code") == "PGRST202":
         raise ValueError("กรุณารัน TPC_Recovery_Apply_Setup.sql ก่อนใช้ปุ่มยืนยันปรับจริง")
@@ -4916,6 +4920,15 @@ def recovery_prepare_apply(snapshot, specification):
             "spec": spec, "patches": patches, "title": detail["title"], "jobs": detail["jobs"], "impacts": impacts}
 
 
+def recovery_rerun_panel():
+    """Keep confirmation feedback local; the next-analysis button reloads the full report."""
+    from streamlit.errors import StreamlitAPIException
+    try:
+        st.rerun(scope="fragment")
+    except StreamlitAPIException:
+        st.rerun(scope="app")
+
+
 def recovery_finish_apply(result):
     if result.get("committed") is not True:
         raise requests.RequestException("ยังยืนยันผลการบันทึกไม่ได้")
@@ -4923,7 +4936,7 @@ def recovery_finish_apply(result):
     for key in ("recovery_apply_pending", "recovery_apply_preview", "recovery_analysis", "external_pending_orders"):
         st.session_state.pop(key, None)
     clear_shop_work_caches()
-    st.rerun(scope="app")
+    recovery_rerun_panel()
 
 
 def render_recovery_apply_receipt():
@@ -4934,11 +4947,15 @@ def render_recovery_apply_receipt():
     receipt = st.session_state.get("recovery_apply_receipt")
     if receipt:
         st.success("บันทึกทางเลือกแล้ว: " + safe_str(receipt.get("title")))
-        st.caption("บันทึกทั้งชุดพร้อมประวัติแล้ว ข้อมูลคิวจะโหลดใหม่ ให้จำลองใหม่ก่อนปรับรายการถัดไป")
+        st.caption("บันทึกทั้งชุดพร้อมประวัติแล้ว กล่องนี้แสดงผลทันทีโดยไม่โหลดกราฟทั้งหน้าซ้ำ กดปุ่มด้านล่างเพื่ออัปเดตกราฟและคิวล่าสุดก่อนวิเคราะห์ต่อ")
+        command_seconds = receipt.get("_client_command_seconds")
+        if isinstance(command_seconds, (int, float)):
+            st.caption(f"เวลารอคำสั่งยืนยันรวมเครือข่าย {command_seconds:.2f} วินาที • ไม่รวมเวลาโหลดกราฟทั้งหน้า")
         st.button("✓ ยืนยันปรับจริงแล้ว", disabled=True, use_container_width=True, key="recovery_apply_done")
-        if st.button("เริ่มวิเคราะห์รายการถัดไป", key="recovery_apply_next"):
+        if st.button("อัปเดตกราฟและเริ่มวิเคราะห์รายการถัดไป", key="recovery_apply_next"):
             st.session_state.pop("recovery_apply_receipt", None)
             st.session_state.pop("recovery_impact_option", None)
+            st.session_state["recovery_open"] = True
             st.rerun(scope="app")
         return True
     pending = st.session_state.get("recovery_apply_pending")
@@ -5017,23 +5034,29 @@ def render_recovery_apply(result, selected_option, analysis):
     payload.update(actor=safe_str(st.session_state.get("username"), "Admin"), reason=reason.strip(), vendor=vendor.strip(), sent_at=sent.isoformat() if sent else None, note=note.strip())
     st.session_state["recovery_apply_pending"] = payload
     try:
-        recovery_finish_apply(recovery_command("commit", payload))
+        with st.spinner("กำลังบันทึกทางเลือกทั้งชุดและตรวจผล กรุณารอคำตอบ"):
+            committed = recovery_command("commit", payload)
+        recovery_finish_apply(committed)
     except ValueError as exc:
         st.session_state.pop("recovery_apply_pending", None)
         st.session_state.pop("recovery_apply_preview", None)
         st.session_state["recovery_apply_error"] = "ไม่บันทึกทางเลือก: " + str(exc)
-        st.rerun(scope="app")
+        recovery_rerun_panel()
     except requests.RequestException:
-        st.rerun(scope="app")
+        recovery_rerun_panel()
 
 
+@st.fragment
 def render_plan_recovery_center(jobs, masters, summary):
     if not admin_dashboard_machine_transfer_allowed():
         return
-    with st.expander("🧭 ผู้ช่วยวิเคราะห์กู้แผน — จำลองก่อนปรับจริง", expanded=False):
-        if not st.checkbox("เปิดผู้ช่วยวิเคราะห์กู้แผน", key="recovery_open"):
+    show_notice = any(st.session_state.get(key) for key in ("recovery_apply_receipt", "recovery_apply_pending", "recovery_apply_error"))
+    with st.expander("🧭 ผู้ช่วยวิเคราะห์กู้แผน — จำลองก่อนปรับจริง",
+                     expanded=bool(show_notice or st.session_state.get("recovery_open"))):
+        # Keep completion/status in this same panel, including after widget cleanup.
+        if show_notice and render_recovery_apply_receipt():
             return
-        if render_recovery_apply_receipt():
+        if not st.checkbox("เปิดผู้ช่วยวิเคราะห์กู้แผน", key="recovery_open"):
             return
         st.info("เริ่มจากแผนที่กำหนดส่งใกล้ที่สุด ทุกทางเลือกเป็นการทดลองแยกกัน เลือกหนึ่งทางเลือก แล้วตรวจคิวล่าสุดก่อนกดยืนยันปรับจริงในข้อ 5")
         options = summary["แผนงาน"].astype(str).tolist()
@@ -5233,11 +5256,6 @@ def render_missing_finish_filter(missing):
 def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_only=False, precomputed_chain=None):
     if chart_only:
         read_only = True
-    recovery_receipt_shown = False
-    if (not chart_only and is_admin and not read_only
-            and any(st.session_state.get(key) for key in ("recovery_apply_receipt", "recovery_apply_pending", "recovery_apply_error"))):
-        with st.expander("🧭 ผลการยืนยันทางเลือกกู้แผน", expanded=True):
-            recovery_receipt_shown = render_recovery_apply_receipt()
     device_mode = get_device_mode()
     mobile_view = device_mode == "mobile"
     tablet_view = device_mode == "tablet"
@@ -5263,6 +5281,8 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
     master_df, table_ready = fetch_plan_masters()
     if not table_ready:
         st.error("ยังไม่พบตาราง cnc_plan_master กรุณารันไฟล์ create_cnc_plan_master.sql ใน Supabase SQL Editor ก่อนใช้งานครั้งแรก")
+        if is_admin and not read_only:
+            render_plan_recovery_center(calc_df, master_df, pd.DataFrame(columns=["แผนงาน"]))
         return
     delete_feedback = None if read_only else st.session_state.pop("project_master_delete_feedback", None)
     if delete_feedback:
@@ -5338,6 +5358,8 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
     if master_df.empty:
         render_production_time_form(production_form_masters)
         st.info("ยังไม่มีแผนงานที่กำหนดกรอบเวลา Production")
+        if is_admin and not read_only:
+            render_plan_recovery_center(calc_df, production_form_masters, pd.DataFrame(columns=["แผนงาน"]))
         return
 
     # ซ่อน Project Master เมื่อทุกงานของแผนนั้นเสร็จสิ้นแล้ว
@@ -5359,6 +5381,8 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
     if master_df.empty:
         render_production_time_form(production_form_masters)
         st.success("แผนงานที่กำหนดไว้ผลิตเสร็จครบทั้งหมดแล้ว จึงไม่มีแผนคงเหลือใน Project Master")
+        if is_admin and not read_only:
+            render_plan_recovery_center(calc_df, production_form_masters, pd.DataFrame(columns=["แผนงาน"]))
         return
 
     # ใช้เวลาลูกโซ่ชุดเดียวกับตารางสั่งผลิต ไม่ใช้ ready_at ดิบซึ่งอาจอยู่ก่อน
@@ -5896,8 +5920,10 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
     
     if executive_issues:
         st.markdown("#### 🚨 ปัญหา ผลกระทบ และสิ่งที่ต้องตัดสินใจ")
-        if is_admin and not read_only and not recovery_receipt_shown:
-            render_plan_recovery_center(calc_df, production_form_masters, summary_view)
+    # The tool must remain reachable after a successful adjustment, with or without alerts.
+    if is_admin and not read_only:
+        render_plan_recovery_center(calc_df, production_form_masters, summary_view)
+    if executive_issues:
         st.caption("ผลประเมินระดับแผนรวมทุกเครื่องและ Drawing ไม่ใช่ผลของเครื่องที่เปิดดูเพียงเครื่องเดียว; สถานะรอผลิต/กำลังผลิตเป็นข้อมูลจริง ส่วนวันจบและความเสี่ยงเป็นค่าคาดการณ์")
         for issue_no, issue in enumerate(executive_issues[:5], start=1):
             issue_box = st.error if issue["level"] == "critical" else st.warning
