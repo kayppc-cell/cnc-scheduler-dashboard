@@ -4007,17 +4007,22 @@ def split_project_department_drawings(breakdown):
     return groups
 
 
-def build_project_queue_audit(plan_rows, production_due, include_finished=False):
+def build_project_queue_audit(plan_rows, production_due, include_finished=False, forecast_by_id=None):
     output = []
     for row in plan_rows:
         status = safe_str(row.get("สถานะงาน"))
         if ("เสร็จสิ้น" in status and not include_finished) or "จ้างภายนอก" in status:
             continue
-        finish = first_valid_datetime(row.get("_finish"))
-        start = first_valid_datetime(row.get("_start"))
+        # Raw job rows contain entered minutes, not the live schedule columns.
+        # When supplied, the graph's forecast is the sole source for predicted dates.
+        forecast = row if forecast_by_id is None else forecast_by_id.get(safe_int(row.get("ID"), 0), {})
+        finish = first_valid_datetime(forecast.get("_finish"))
+        start = first_valid_datetime(forecast.get("_start"))
         actual_start = first_valid_datetime(row.get("เริ่มจริง"))
         actual_finish = first_valid_datetime(row.get("เสร็จจริง"))
-        assessment = "ข้อมูลเวลาไม่ครบ" if finish is None or production_due is None else ("คิวนี้คาดจบหลัง Production" if finish > production_due else "คิวนี้คาดจบในกรอบ Production")
+        assessment = ("ยังไม่ระบุกำหนดจบ Production" if production_due is None else
+                      "ยังคำนวณวันจบตามคิวไม่ได้" if finish is None else
+                      "คิวนี้คาดจบหลัง Production" if finish > production_due else "คิวนี้คาดจบในกรอบ Production")
         if "เสร็จสิ้น" in status and actual_finish is not None:
             assessment = "ขั้นตอนนี้เสร็จจริงแล้ว ไม่ใช่คิวรอผลิต"
         elif actual_finish is not None:
@@ -4028,8 +4033,8 @@ def build_project_queue_audit(plan_rows, production_due, include_finished=False)
                        "เครื่อง":safe_str(row.get("เลือกเครื่องจักร")),"Step":safe_str(row.get("ขั้นตอน (Step)")),"สถานะที่บันทึกจริง":status,
                        "Start จริง":format_thai_datetime(actual_start) if actual_start else "ยังไม่ Start",
                        "Finish จริง":format_thai_datetime(actual_finish) if actual_finish else "ยังไม่ Finish",
-                       "เริ่มคาดการณ์ตามคิว":format_thai_datetime(start) if start else "ไม่มีข้อมูล",
-                       "จบคาดการณ์ตามคิว":format_thai_datetime(finish) if finish else "ไม่มีข้อมูล",
+                       "เริ่มคาดการณ์ตามคิว":format_thai_datetime(start) if start else "ยังไม่มีผลคาดการณ์",
+                       "จบคาดการณ์ตามคิว":format_thai_datetime(finish) if finish else "ยังไม่มีผลคาดการณ์",
                        "กรอบจบ Production":format_thai_datetime(production_due) if production_due else "ไม่มีข้อมูล",
                        "ผลประเมินเฉพาะคิวนี้":assessment})
     ranks = {name:i for i,name in enumerate(MACHINE_LIST)}
@@ -5862,8 +5867,11 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
                 })
         executive_issues = sorted(executive_issues, key=lambda value: value["score"], reverse=True)
         # Reuse the existing snapshot; no extra database requests or queue calculations.
-        evidence_by_plan, sequence_rows = {}, {}
+        evidence_by_plan, sequence_rows, queue_forecasts_by_id = {}, {}, {}
         for evidence_row in jobs.to_dict("records"):
+            forecast_id = safe_int(evidence_row.get("ID"), 0)
+            if forecast_id > 0:
+                queue_forecasts_by_id[forecast_id] = evidence_row
             evidence_by_plan.setdefault(normalize_filter_key(evidence_row.get("แผนงาน")), []).append(evidence_row)
             evidence_start = first_valid_datetime(evidence_row.get("_start"))
             if evidence_start is not None:
@@ -5872,17 +5880,19 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
         for machine, entries in sequence_rows.items():
             entries.sort(key=lambda value: value[0])
             machine_sequences[machine] = ([value[0] for value in entries], [value[1] for value in entries])
-        evidence_jobs_by_id = {safe_int(row.get("ID")): row for row in calc_df.to_dict("records") if safe_int(row.get("ID")) > 0}
+        raw_audit_rows = calc_df.to_dict("records")
+        evidence_jobs_by_id = {safe_int(row.get("ID")): row for row in raw_audit_rows if safe_int(row.get("ID")) > 0}
         evidence_due_by_plan = {normalize_filter_key(row.get("plan_code")): first_valid_datetime(row.get("customer_due")) for row in production_form_masters.to_dict("records")}
         for issue in executive_issues[:5]:
             issue["drawing_breakdown"] = drawing_status_by_plan.get(normalize_filter_key(issue["plan_code"]), {})
-            audit_plan_rows = [row for row in calc_df.to_dict("records") if normalize_filter_key(row.get("แผนงาน")) == normalize_filter_key(issue["plan_code"])]
-            issue["queue_audit"] = build_project_queue_audit(audit_plan_rows, evidence_due_by_plan.get(normalize_filter_key(issue["plan_code"])), include_finished=True)
+            audit_plan_rows = [row for row in raw_audit_rows if normalize_filter_key(row.get("แผนงาน")) == normalize_filter_key(issue["plan_code"])]
+            issue["queue_audit"] = build_project_queue_audit(audit_plan_rows, evidence_due_by_plan.get(normalize_filter_key(issue["plan_code"])), include_finished=True,
+                                                           forecast_by_id=queue_forecasts_by_id)
             plan_summary = summary_view[summary_view["แผนงาน"].map(normalize_filter_key).eq(normalize_filter_key(issue["plan_code"]))]
             issue["report_consistent"] = bool(not plan_summary.empty
                 and issue["drawing_breakdown"].get("remaining") == safe_int(plan_summary.iloc[0].get("Drawing คงเหลือ"))
                 and not issue["drawing_breakdown"].get("counts", {}).get("ข้อมูลต้องตรวจสอบ", 0)
-                and not any(row["ผลประเมินเฉพาะคิวนี้"] in ("ข้อมูลเวลาไม่ครบ", "สถานะกับ Finish จริงขัดกัน ต้องตรวจสอบ", "สถานะเสร็จแต่ไม่มี Finish จริง ต้องตรวจสอบ") for row in issue["queue_audit"]))
+                and not any(row["ผลประเมินเฉพาะคิวนี้"] in ("ข้อมูลเวลาไม่ครบ", "ยังคำนวณวันจบตามคิวไม่ได้", "ยังไม่ระบุกำหนดจบ Production", "สถานะกับ Finish จริงขัดกัน ต้องตรวจสอบ", "สถานะเสร็จแต่ไม่มี Finish จริง ต้องตรวจสอบ") for row in issue["queue_audit"]))
 
             issue["evidence_summary"], issue["evidence_rows"] = build_project_delay_evidence(
                 evidence_by_plan.get(normalize_filter_key(issue["plan_code"]), []),
@@ -6058,10 +6068,11 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
                 f"**แนวทางพิจารณา:** {issue['decision']}"
             )
             quality_rows = [row for row in issue.get("queue_audit", []) if row.get("ผลประเมินเฉพาะคิวนี้") in (
-                "ข้อมูลเวลาไม่ครบ", "สถานะกับ Finish จริงขัดกัน ต้องตรวจสอบ", "สถานะเสร็จแต่ไม่มี Finish จริง ต้องตรวจสอบ")]
+                "ข้อมูลเวลาไม่ครบ", "ยังคำนวณวันจบตามคิวไม่ได้", "ยังไม่ระบุกำหนดจบ Production", "สถานะกับ Finish จริงขัดกัน ต้องตรวจสอบ", "สถานะเสร็จแต่ไม่มี Finish จริง ต้องตรวจสอบ")]
             if quality_rows:
                 historic = sum(row.get("ผลประเมินเฉพาะคิวนี้") == "สถานะเสร็จแต่ไม่มี Finish จริง ต้องตรวจสอบ" for row in quality_rows)
                 with st.expander(f"รายละเอียดข้อมูลที่ต้องตรวจสอบ {len(quality_rows)} คิว (ประวัติเก่าไม่มี Finish {historic} คิว)", expanded=False):
+                    st.caption("แยกสาเหตุว่า “ยังคำนวณวันจบตามคิวไม่ได้” หรือ “ยังไม่ระบุกำหนดจบ Production” โดยไม่ได้หมายความว่าจำนวนนาที Setup / Basic / โปรแกรมหาย; งานรอคิวที่ยังไม่มี Start / Finish จริงเป็นเรื่องปกติ")
                     st.caption("แสดงผลคาดการณ์จากคิวปัจจุบันต่อไป แยกข้อมูลประวัติ/รายการที่ไม่ครบไว้ตรวจสอบ ไม่ได้สรุปว่าคิวเหล่านี้ยังรอผลิต และไม่เปลี่ยนสถานะงานจริง")
                     st.dataframe(pd.DataFrame(quality_rows),hide_index=True,use_container_width=True)
             breakdown = issue.get("drawing_breakdown", {})
