@@ -4494,7 +4494,7 @@ def recovery_analyze(jobs, masters, selected_plans, now, candidate_limit=5, time
     """Bounded independent scenarios; a supplied snapshot binds each result to exact write inputs."""
     import math
     started = tpc_auth_time.perf_counter()
-    if not 1 <= candidate_limit <= 30 or not 1 <= scenario_limit <= 120 or not 0 < budget_seconds <= 30:
+    if not 1 <= candidate_limit <= 60 or not 1 <= scenario_limit <= 120 or not 0 < budget_seconds <= 30:
         raise ValueError("ขอบเขตการวิเคราะห์ไม่ถูกต้อง")
     if not math.isfinite(time_factor) or not 0.5 <= time_factor <= 2 or not math.isfinite(extra_setup) or not 0 <= extra_setup <= 1440:
         raise ValueError("ตัวคูณเวลาหรือ Setup เพิ่มไม่ถูกต้อง")
@@ -4949,11 +4949,94 @@ def recovery_rerun_panel():
         st.rerun(scope="app")
 
 
+def render_recovery_scroll_restore():
+    """One bounded, user-cancellable return to the form after a confirmed commit."""
+    request = st.session_state.pop("recovery_scroll_request", None)
+    if not request or not admin_dashboard_machine_transfer_allowed():
+        return
+    nonce = hashlib.sha256(safe_str(request).encode()).hexdigest()[:24]
+    script = """
+<script>
+(() => {
+  const token = '__TPC_RECOVERY_SCROLL_TOKEN__';
+  let cleanup = () => {};
+  try {
+    if (window.frameElement) window.frameElement.tabIndex = -1;
+    const host = window.parent;
+    const doc = host.document;
+    const key = '__tpcRecoveryFormReturn';
+    const previous = host[key];
+    if (previous && previous.token === token) return;
+    if (previous && previous.cancel) previous.cancel();
+    const state = {token, cancel: null};
+    host[key] = state;
+    let stopped = false, observer = null, timer = null, raf = null;
+    let focused = null, positioned = false;
+    const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      if (observer) observer.disconnect();
+      if (timer !== null) host.clearTimeout(timer);
+      if (raf !== null) host.cancelAnimationFrame(raf);
+      events.forEach(name => doc.removeEventListener(name, stop, true));
+      doc.removeEventListener('scroll', schedule, true);
+      state.cancel = null;
+    }
+    state.cancel = stop;
+    cleanup = stop;
+    function restore() {
+      if (stopped) return;
+      const anchor = doc.getElementById('tpc-recovery-analysis-anchor') ||
+                     doc.getElementById('tpc-recovery-panel-anchor');
+      if (!anchor) return;
+      const form = anchor.closest('form, [data-testid="stForm"]');
+      const input = form && (form.querySelector('input[role="combobox"]:not([disabled])') ||
+                            form.querySelector('input:not([disabled]):not([type="hidden"])'));
+      const focusTarget = input || anchor;
+      if (!positioned) {
+        anchor.scrollIntoView({behavior: 'auto', block: 'start', inline: 'nearest'});
+        positioned = true;
+      }
+      // Reconcile a late graph/layout resize, without repeatedly stealing focus.
+      const rect = focusTarget.getBoundingClientRect();
+      const height = host.innerHeight || doc.documentElement.clientHeight;
+      if (rect.top < 64 || rect.bottom > height - 16) {
+        anchor.scrollIntoView({behavior: 'auto', block: 'start', inline: 'nearest'});
+      }
+      if (focused !== focusTarget && typeof focusTarget.focus === 'function') {
+        focusTarget.focus({preventScroll: true});
+        focused = focusTarget;
+      }
+    }
+    function schedule() {
+      if (stopped || raf !== null) return;
+      raf = host.requestAnimationFrame(() => { raf = null; restore(); });
+    }
+    // Stop immediately when the user starts typing, clicking, or scrolling.
+    events.forEach(name => doc.addEventListener(name, stop, {capture: true, passive: true}));
+    doc.addEventListener('scroll', schedule, {capture: true, passive: true});
+    observer = new host.MutationObserver(schedule);
+    observer.observe(doc.body, {childList: true, subtree: true, attributes: true,
+                                attributeFilter: ['style', 'class', 'disabled', 'aria-disabled']});
+    timer = host.setTimeout(stop, 2500);
+    restore();
+  } catch (_) {
+    cleanup();
+    // Browsers that disallow parent access still retain the normal form.
+  }
+})();
+</script>
+"""
+    components.html(script.replace("__TPC_RECOVERY_SCROLL_TOKEN__", nonce), height=0, scrolling=False)
+
+
 def recovery_finish_apply(result):
     if result.get("committed") is not True:
         raise requests.RequestException("ยังยืนยันผลการบันทึกไม่ได้")
     st.session_state["recovery_apply_receipt"] = result
     st.session_state["recovery_reopen_requested"] = True
+    st.session_state["recovery_scroll_request"] = result.get("request_key")
     for key in ("recovery_apply_pending", "recovery_apply_preview", "recovery_analysis", "external_pending_orders"):
         st.session_state.pop(key, None)
     clear_shop_work_caches()
@@ -5066,6 +5149,7 @@ def render_plan_recovery_center(jobs, masters, summary):
     show_notice = any(st.session_state.get(key) for key in ("recovery_apply_receipt", "recovery_apply_pending", "recovery_apply_error"))
     with st.expander("🧭 ผู้ช่วยวิเคราะห์กู้แผน — จำลองก่อนปรับจริง",
                      expanded=bool(show_notice or st.session_state.get("recovery_open"))):
+        st.markdown('<div id="tpc-recovery-panel-anchor" tabindex="-1" style="height:0;scroll-margin-top:88px"></div>', unsafe_allow_html=True)
         # Keep completion/status in this same panel, including after widget cleanup.
         if show_notice and render_recovery_apply_receipt():
             return
@@ -5080,9 +5164,10 @@ def render_plan_recovery_center(jobs, masters, summary):
         options.sort(key=lambda plan: (due.get(plan) or datetime.max, plan))
         now = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
         with st.form("recovery_analysis_form"):
+            st.markdown('<div id="tpc-recovery-analysis-anchor" tabindex="-1" style="height:0;scroll-margin-top:88px"></div>', unsafe_allow_html=True)
             plans = st.multiselect("แผนที่ต้องการช่วย (ครั้งละไม่เกิน 10 แผน)", options, default=options[:3],
                                    format_func=lambda plan: plan + " | กำหนด " + (format_tpc_report_datetime(due[plan]) if due.get(plan) else "ยังไม่ระบุ"))
-            count = st.selectbox("จำนวนคิวรวมทุกแผนที่จะหยิบมาทดลองอัตโนมัติ", [3, 5, 8, 12, 20, 30], index=1)
+            count = st.selectbox("จำนวนคิวรวมทุกแผนที่จะหยิบมาทดลองอัตโนมัติ", [3, 5, 8, 12, 20, 30, 60], index=1)
             st.caption("จำนวนคิวเป็นยอดรวมของแผนที่เลือก ไม่ใช่จำนวนต่อแผน ทดลองครั้งละ 1 ทางเลือกต่อคิววนกันไปก่อน และแสดงจำนวนที่คำนวณได้จริงด้านล่าง")
             job_options = [0] + [safe_int(row["ID"]) for row in jobs.to_dict("records") if safe_str(row.get("แผนงาน")) in options and recovery_unstarted_job(row)]
             labels = {safe_int(row["ID"]): f"{row.get('แผนงาน')} | {row.get('ชื่อ Drawing.')} | {row.get('เลือกเครื่องจักร')} | ID {safe_int(row['ID'])}" for row in jobs.to_dict("records")}
@@ -5287,6 +5372,8 @@ def render_dashboard_project_master_fragment():
     refresh_work_calendar()
     _, calc = dashboard_fragment_snapshot()
     render_project_master_dashboard(calc, role == "admin")
+    # Send the browser instruction last, after all report/graph elements are rebuilt.
+    render_recovery_scroll_restore()
 
 
 def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_only=False, precomputed_chain=None):
