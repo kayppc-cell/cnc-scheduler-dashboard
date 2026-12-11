@@ -4078,27 +4078,79 @@ def merge_project_queue_details(evidence_rows, audit_rows):
     return result
 
 
-def render_project_department_drawings(breakdown, evidence_rows, plan_code, audit_rows=None):
+def build_project_production_risks(breakdown, plan_rows, forecast_by_id, production_due):
+    """One row per late production Drawing, using this report's existing chain only."""
+    production = split_project_department_drawings(breakdown)["production"]
+    rows_by_drawing = {}
+    for row in plan_rows:
+        if "จ้างภายนอก" in safe_str(row.get("สถานะงาน")):
+            continue
+        key = (normalize_filter_key(row.get("แผนงาน")), normalize_filter_key(row.get("ชื่อ Drawing.")))
+        rows_by_drawing.setdefault(key, []).append(row)
+    due = first_valid_datetime(production_due)
+    late_rows, unknown_count, within_count = [], 0, 0
+    for drawing in production:
+        key = (normalize_filter_key(drawing.get("แผนงาน")), normalize_filter_key(drawing.get("Drawing")))
+        entries = rows_by_drawing.get(key, [])
+        pending = [row for row in entries if not (
+            "เสร็จสิ้น" in safe_str(row.get("สถานะงาน"))
+            and first_valid_datetime(row.get("เสร็จจริง")) is not None)]
+        # Contradictory actual history must be checked, not treated as an outsource candidate.
+        conflict = any(("เสร็จสิ้น" in safe_str(row.get("สถานะงาน")))
+                       or first_valid_datetime(row.get("เสร็จจริง")) is not None for row in pending)
+        finishes = [first_valid_datetime(forecast_by_id.get(safe_int(row.get("ID"), 0), {}).get("_finish"))
+                    for row in pending]
+        known = [finish for finish in finishes if finish is not None]
+        incomplete = len(known) != len(pending)
+        finish = max(known) if known else None
+        if due is None or finish is None or conflict or not pending:
+            unknown_count += 1
+            continue
+        if finish <= due:
+            if incomplete:
+                unknown_count += 1
+            else:
+                within_count += 1
+            continue
+        late_hours = (finish - due).total_seconds() / 3600.0
+        late_text = f"{late_hours:.3g}" if late_hours < 0.1 else f"{late_hours:,.1f}"
+        process_labels = [f"{safe_str(row.get('ขั้นตอน (Step)'), 'ไม่ระบุ Process')} — "
+                          f"{safe_str(row.get('เลือกเครื่องจักร'), 'ไม่ระบุเครื่อง')}" for row in pending]
+        notes = []
+        if incomplete:
+            notes.append("มี Process ที่ยังคำนวณวันจบไม่ได้ วันจบ/ชั่วโมงเกินเป็นอย่างน้อย")
+        if any(first_valid_datetime(row.get("เริ่มจริง")) is not None
+               or any(word in safe_str(row.get("สถานะงาน")) for word in ("กำลังผลิต", "พักงาน", "รอวัสดุ"))
+               for row in pending):
+            notes.append("มีงานเริ่มแล้ว/พักงาน ต้องตรวจ Process ที่ส่งจ้างได้ก่อน")
+        shown = {"แผนงาน": drawing.get("แผนงาน"), "Drawing": drawing.get("Drawing"),
+                 "สถานะ Drawing": drawing.get("สถานะ Drawing"),
+                 "กำหนดจบ Production": format_tpc_report_datetime(due),
+                 "คาดจบผลิตตามคิว": format_tpc_report_datetime(finish),
+                 "เกินกำหนด (ชม.ปฏิทิน)": ("อย่างน้อย " if incomplete else "") + late_text,
+                 "Process ที่เหลือ": len(pending), "Process / เครื่องที่ยังไม่เสร็จ": " ; ".join(process_labels),
+                 "ข้อควรตรวจสอบก่อนส่งจ้าง": " ; ".join(notes) or "ตรวจความพร้อมผู้รับจ้างและกำหนดรับกลับ"}
+        late_rows.append((late_hours, shown))
+    late_rows.sort(key=lambda item: (-item[0], normalize_filter_key(item[1]["Drawing"])))
+    return {"rows": [row for _, row in late_rows], "unknown_count": unknown_count,
+            "within_count": within_count, "total": len(production)}
+
+
+def render_project_department_drawings(breakdown, plan_code, production_risks):
     groups = split_project_department_drawings(breakdown)
-    key = normalize_filter_key(plan_code)
-    counts = breakdown.get("counts", {})
-    st.markdown(f"**ฝ่ายผลิต - คงเหลือ {len(groups['production'])} Drawing**")
-    st.caption(" | ".join(f"{label}: {counts.get(label,0)} Drawing" for label in ("รอผลิต", "กำลังผลิต", "พักงาน", "รอ/กำลังแก้ไข")))
-    st.caption("รวมงานแก้ไขที่กลับมาฝ่ายผลิต นับ Drawing ไม่ซ้ำ; รายละเอียดคิว/Step อาจมากกว่าจำนวน Drawing")
-    st.caption("ชื่อ Drawing ที่ลงท้าย Welding ไม่ใช่สถานะงานเชื่อม ให้ดูเครื่องและ Step ที่ยังไม่เสร็จ; ขั้นตอนเชื่อมที่เสร็จแล้วจะแสดงแยกจากขั้น CNC หรือขั้นถัดไป")
-    if groups["production"]:
-        with st.expander("ดู Drawing ของฝ่ายผลิต", expanded=True):
-            frame = pd.DataFrame(groups["production"]).drop(columns=["สถานะเส้นทาง/QC"], errors="ignore")
-            render_project_evidence_table(frame)
-            render_delay_evidence_print_button(frame.to_dict("records"), f"{plan_code} - ฝ่ายผลิต")
+    risk_rows = production_risks.get("rows", [])
+    st.markdown(f"**ฝ่ายผลิต - Drawing คาดไม่ทัน Production {len(risk_rows)} ใบ**")
+    st.caption("แสดงเฉพาะ Drawing ที่มี Process ผลิตคาดจบเกินกำหนด Production เรียงช้าที่สุดก่อน หนึ่งแถวต่อ Drawing เพื่อพิจารณาส่งจ้างภายนอก ไม่รวมใบที่ยังทันกำหนด")
+    st.caption("วันจบใช้ผลลูกโซ่เดียวกับกราฟ รวมการรอ Process ก่อนหน้า; ชั่วโมงเกินเป็นเวลาปฏิทิน รวมกลางคืน/วันหยุด ไม่ใช่ชั่วโมงผลิต และยังไม่รวมเวลาตรวจ QC/ขนส่ง")
+    if risk_rows:
+        with st.expander("Drawing ที่ควรพิจารณาส่งจ้างภายนอก", expanded=True):
+            render_project_evidence_table(risk_rows)
+            render_delay_evidence_print_button(risk_rows, f"{plan_code} - Drawing คาดไม่ทัน Production")
     else:
-        st.info("ไม่มี Drawing คงเหลือในฝ่ายผลิตตามข้อมูลชุดนี้")
-    with st.expander("รายละเอียดคิว / Step และตรวจเทียบหน้าเครื่องด้วย ID", expanded=False):
-        queue_details = merge_project_queue_details(evidence_rows, audit_rows or [])
-        st.caption("หนึ่งแถวต่อ ID คิว รวมสถานะจริง เวลาแผน เวลาเริ่ม–จบจริง และหลักฐานไว้ที่เดียว; ขั้นตอนที่เสร็จแล้วคงไว้ให้ตรวจเทียบ ไม่ใช่งานค้าง")
-        render_project_evidence_table(queue_details)
-        if queue_details:
-            render_delay_evidence_print_button(queue_details, f"{plan_code} - รายละเอียดคิวและตรวจเทียบหน้าเครื่อง")
+        st.info("ยังไม่พบ Drawing ฝ่ายผลิตที่ยืนยันจากผลคาดการณ์ได้ว่าจะจบเกิน Production")
+    if production_risks.get("unknown_count", 0):
+        st.warning(f"ยังประเมินไม่ได้ {production_risks['unknown_count']} Drawing เพราะกำหนดจบ ผลคาดการณ์ หรือสถานะ/เวลาจริงต้องตรวจสอบ ไม่รวมเป็นงานทันกำหนดหรือหลุดแผน ดูหัวข้อข้อมูลที่ต้องตรวจสอบ")
+    st.caption("ตารางนี้ใช้พิจารณาเท่านั้น ไม่ส่งจ้างหรือเปลี่ยนคิวอัตโนมัติ; รายละเอียด Start/Finish และลำดับคิวดูที่โหมดคิวงานหน้าเครื่อง")
     st.markdown(f"**QC - ผลิตครบ รอ/กำลังตรวจ {len(groups['qc'])} Drawing**")
     st.caption("แสดงเฉพาะ Drawing ที่ผลิตครบและเส้นทางอยู่สถานะรอ QC ไม่รวมงานที่ส่งกลับไปผลิตแก้ไข")
     if groups["qc"]:
@@ -5888,6 +5940,9 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
             audit_plan_rows = [row for row in raw_audit_rows if normalize_filter_key(row.get("แผนงาน")) == normalize_filter_key(issue["plan_code"])]
             issue["queue_audit"] = build_project_queue_audit(audit_plan_rows, evidence_due_by_plan.get(normalize_filter_key(issue["plan_code"])), include_finished=True,
                                                            forecast_by_id=queue_forecasts_by_id)
+            issue["production_risks"] = build_project_production_risks(
+                issue["drawing_breakdown"], audit_plan_rows, queue_forecasts_by_id,
+                evidence_due_by_plan.get(normalize_filter_key(issue["plan_code"])))
             plan_summary = summary_view[summary_view["แผนงาน"].map(normalize_filter_key).eq(normalize_filter_key(issue["plan_code"]))]
             issue["report_consistent"] = bool(not plan_summary.empty
                 and issue["drawing_breakdown"].get("remaining") == safe_int(plan_summary.iloc[0].get("Drawing คงเหลือ"))
@@ -6078,9 +6133,8 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
             breakdown = issue.get("drawing_breakdown", {})
             if breakdown.get("counts", {}).get("ข้อมูลต้องตรวจสอบ", 0):
                 st.caption(f"มี Drawing ที่ยังยืนยันสถานะไม่ได้ {breakdown['counts']['ข้อมูลต้องตรวจสอบ']} รายการ ดูแยกในรายละเอียด ไม่รวมว่าเป็นงานรอผลิตโดยอัตโนมัติ")
-            with st.expander(f"🔎 หลักฐานราย Drawing / Step — แผน {issue['plan_code']}", expanded=False):
-                st.caption("แสดงข้อมูลคิวและสถานะที่บันทึกไว้ แต่ยังระบุสาเหตุที่แท้จริงไม่ได้ เช่น เครื่องเสีย ขาดคน หรือรอวัสดุ ต้องมีข้อมูลยืนยันเพิ่มเติม; งานเดียวกันอาจอยู่ในหลายกลุ่ม และเวลารออาจซ้อนกัน จึงไม่ควรนำจำนวนงานหรือเวลามาบวกเป็นยอดรวม")
-                render_project_department_drawings(issue.get("drawing_breakdown", {}), issue.get("evidence_rows", []), issue["plan_code"], audit_rows=issue.get("queue_audit", []))
+            with st.expander(f"🔎 Drawing ที่ต้องพิจารณา / QC — แผน {issue['plan_code']}", expanded=False):
+                render_project_department_drawings(issue.get("drawing_breakdown", {}), issue["plan_code"], issue.get("production_risks", {}))
 
 
 
