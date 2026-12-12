@@ -3587,6 +3587,163 @@ def delete_plan_master(plan_code):
     except Exception:
         return False
 
+
+def plan_master_recycle_command(action, data=None):
+    """Admin-only, explicit request. Never retry an uncertain restore automatically."""
+    if st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน" or st.session_state.get("user_role") != "admin":
+        raise ValueError("เครื่องมือกู้แผนสำหรับ Admin เท่านั้น")
+    if action not in ("list", "restore", "status"):
+        raise ValueError("คำสั่งกู้แผนไม่ถูกต้อง")
+    response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/rpc/tpc_plan_master_recycle",
+                             headers=flow_api_headers(write=True), json={"p_action": action, "p_data": data or {}}, timeout=20)
+    if 400 <= response.status_code < 500:
+        raise ValueError("ยังดำเนินการไม่ได้ กรุณาตรวจว่าติดตั้ง TPC_Plan_Master_Restore_Setup.sql แล้ว และโหลดรายการใหม่หากแผนถูกแก้ไขระหว่างนี้")
+    if response.status_code != 200:
+        raise requests.RequestException("ยังยืนยันผลจากระบบไม่ได้")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise requests.RequestException("ยังยืนยันผลจากระบบไม่ได้") from exc
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise requests.RequestException("ผลตอบกลับไม่ครบ กรุณาตรวจสถานะก่อนทำซ้ำ")
+    if action in ("restore", "status") and result.get("request_key") != (data or {}).get("request_key"):
+        raise requests.RequestException("รหัสคำขอกู้แผนไม่ตรง กรุณาตรวจสถานะ")
+    return result
+
+
+def prepare_plan_master_restore(archived, untracked, select_all=False, common_start=None, common_due=None):
+    """Build one batch. Legacy missing plans need explicit dates, never guessed defaults."""
+    items = []
+    for row in archived.to_dict("records"):
+        if select_all or row.get("กู้คืน") is True:
+            items.append({"kind": "trash", "trash_id": safe_str(row.get("_trash_id"))})
+    for row in untracked.to_dict("records"):
+        if not (select_all or row.get("กู้คืน") is True):
+            continue
+        code = safe_str(row.get("แผนงาน"))
+        start = first_valid_datetime(row.get("เริ่ม Production"), common_start)
+        due = first_valid_datetime(row.get("สิ้นสุด Production"), common_due)
+        if start is None or due is None or due <= start:
+            raise ValueError(f"แผน {code} ยังไม่มีกรอบเวลาเดิม กรุณาระบุวันเริ่มและสิ้นสุด Production ให้ครบและเรียงถูกต้อง")
+        items.append({"kind": "untracked", "plan_code": code, "customer_start": start.strftime("%Y-%m-%d %H:%M:%S"),
+                      "customer_due": due.strftime("%Y-%m-%d %H:%M:%S"), "note": safe_str(row.get("หมายเหตุ"))})
+    if not items:
+        raise ValueError("กรุณาเลือกแผนที่ต้องการกู้คืน")
+    if len(items) > 200:
+        raise ValueError("กู้คืนได้ครั้งละไม่เกิน 200 แผน")
+    return {"request_key": str(uuid.uuid4()), "items": items}
+
+
+def finish_plan_master_restore(result):
+    if result.get("committed") is not True or not isinstance(result.get("restored"), list):
+        raise requests.RequestException("ยังไม่ยืนยันว่ากู้แผนสำเร็จ กรุณาตรวจสถานะ")
+    st.session_state["plan_restore_notice"] = result["restored"]
+    for key in ("plan_restore_pending", "plan_restore_snapshot", "plan_restore_absent"):
+        st.session_state.pop(key, None)
+    fetch_plan_masters.clear()
+    recovery_rerun_panel()
+
+
+def render_plan_master_restore():
+    if st.session_state.get("user_role") != "admin" or st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน":
+        return
+    with st.expander("♻️ กู้แผน Production ที่ลบ (เลือกหลายแผนได้)", expanded=bool(st.session_state.get("plan_restore_pending") or st.session_state.get("plan_restore_notice"))):
+        restored = st.session_state.pop("plan_restore_notice", None)
+        if restored:
+            st.success(f"กู้คืนกรอบเวลา Production แล้ว {len(restored)} แผน: {', '.join(restored)}")
+        st.caption("กู้เฉพาะกรอบเวลา Production ไม่เปลี่ยน Drawing, Process, คิว, Baseline หรือเวลา Start/Finish จริง แผนที่งานจบครบแล้วยังอาจถูกซ่อนตามกฎเดิม")
+        pending = st.session_state.get("plan_restore_pending")
+        if pending:
+            st.warning("ยังไม่ยืนยันผลคำขอกู้แผน กรุณาตรวจสถานะก่อนส่งคำขอใหม่")
+            retrying = False
+            try:
+                if st.button("ตรวจสถานะการกู้แผนล่าสุด", key="plan_restore_check"):
+                    result = plan_master_recycle_command("status", {"request_key": pending["request_key"]})
+                    if result.get("committed") is True:
+                        finish_plan_master_restore(result)
+                    st.session_state["plan_restore_absent"] = True
+                    st.info("ยังไม่พบการบันทึกคำขอนี้ สามารถส่งคำขอเดิมซ้ำด้วยรหัสเดิมได้ ระบบจะไม่กู้ซ้ำ")
+                if st.session_state.get("plan_restore_absent") and st.button("ส่งคำขอกู้เดิมอีกครั้ง", key="plan_restore_retry"):
+                    retrying = True
+                    finish_plan_master_restore(plan_master_recycle_command("restore", pending))
+            except ValueError as exc:
+                if retrying:
+                    for key in ("plan_restore_pending", "plan_restore_snapshot", "plan_restore_absent"):
+                        st.session_state.pop(key, None)
+                st.error(str(exc))
+            except requests.RequestException:
+                st.warning("ยังติดต่อเพื่อตรวจผลไม่ได้ กรุณาตรวจสถานะอีกครั้ง ไม่ส่งคำขอซ้ำอัตโนมัติ")
+            return
+        st.caption("แผนที่ลบหลังติดตั้ง SQL กู้เวลาเดิมได้ ส่วนแผนที่ลบก่อนหน้านี้หรือยังไม่เคยตั้งกรอบเวลา ต้องระบุวันเวลาเองในตารางเดียวกัน")
+        if st.button("โหลดรายการแผนที่กู้คืนได้", key="plan_restore_load"):
+            st.session_state.pop("plan_restore_snapshot", None)
+            try:
+                snapshot = plan_master_recycle_command("list")
+                if not isinstance(snapshot.get("archived"), list) or not isinstance(snapshot.get("untracked"), list):
+                    raise ValueError("รายการกู้แผนไม่ครบ กรุณาโหลดใหม่")
+                st.session_state["plan_restore_snapshot"] = snapshot
+                st.session_state["plan_restore_version"] = safe_int(st.session_state.get("plan_restore_version")) + 1
+            except (ValueError, requests.RequestException) as exc:
+                st.error(str(exc))
+                return
+        snapshot = st.session_state.get("plan_restore_snapshot")
+        if not snapshot:
+            return
+        archived = pd.DataFrame([{"กู้คืน": False, "แผนงาน": item["plan_code"],
+            "เริ่ม Production": format_tpc_report_datetime(item.get("customer_start")),
+            "สิ้นสุด Production": format_tpc_report_datetime(item.get("customer_due")),
+            "หมายเหตุ": safe_str(item.get("note")), "_trash_id": item["trash_id"]} for item in snapshot["archived"]])
+        untracked = pd.DataFrame([{"กู้คืน": False, "แผนงาน": item["plan_code"], "เริ่ม Production": pd.NaT,
+            "สิ้นสุด Production": pd.NaT, "หมายเหตุ": ""} for item in snapshot["untracked"]])
+        if archived.empty and untracked.empty:
+            st.info("ไม่มีแผนที่กู้คืนได้ในรายการนี้")
+            return
+        version = safe_int(st.session_state.get("plan_restore_version"))
+        with st.form(f"plan_restore_form_{version}"):
+            select_all = st.checkbox("เลือกกู้ทุกแผนในสองตารางนี้")
+            if not archived.empty:
+                st.markdown(f"**มีเวลาเดิมให้กู้ {len(archived)} แผน**")
+                archived = st.data_editor(archived, hide_index=True, use_container_width=True,
+                    key=f"plan_restore_archived_{version}", disabled=[c for c in archived if c != "กู้คืน"],
+                    column_order=["กู้คืน", "แผนงาน", "เริ่ม Production", "สิ้นสุด Production", "หมายเหตุ"])
+            if not untracked.empty:
+                st.markdown(f"**แผนที่ยังไม่มีกรอบเวลาและไม่มีประวัติให้กู้ {len(untracked)} แผน**")
+                st.caption("อาจเป็นแผนที่ลบก่อนติดตั้ง หรือยังไม่เคยกำหนดกรอบเวลา เลือกแผนแล้วกรอกวันที่ในตาราง หรือใช้กรอบเวลาเดียวกันด้านล่าง")
+                for column in ("เริ่ม Production", "สิ้นสุด Production"):
+                    untracked[column] = pd.to_datetime(untracked[column])
+                untracked = st.data_editor(untracked, hide_index=True, use_container_width=True,
+                    key=f"plan_restore_untracked_{version}", disabled=["แผนงาน"], column_config={
+                        "เริ่ม Production": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm"),
+                        "สิ้นสุด Production": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm")})
+                common = st.checkbox("ใช้กรอบเวลาเดียวกัน เติมเฉพาะช่องวันที่ว่างของแผนเก่าที่เลือก")
+                cols = st.columns(4)
+                common_day = cols[0].date_input("วันที่เริ่ม Production", value=None, format="DD/MM/YYYY")
+                common_time = cols[1].time_input("เวลาเริ่ม Production", value=dtime(8, 30))
+                common_end = cols[2].date_input("วันที่สิ้นสุด Production", value=None, format="DD/MM/YYYY")
+                common_end_time = cols[3].time_input("เวลาสิ้นสุด Production", value=dtime(17, 30))
+            else:
+                common = False
+            submitted = st.form_submit_button("♻️ กู้แผนที่เลือก", type="primary", use_container_width=True)
+        if submitted:
+            try:
+                start = datetime.combine(common_day, common_time) if common and common_day else None
+                due = datetime.combine(common_end, common_end_time) if common and common_end else None
+                payload = prepare_plan_master_restore(archived, untracked, select_all, start, due)
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+            st.session_state["plan_restore_pending"] = payload
+            try:
+                with st.spinner("กำลังกู้กรอบเวลา Production ที่เลือก…"):
+                    finish_plan_master_restore(plan_master_recycle_command("restore", payload))
+            except ValueError as exc:
+                st.session_state.pop("plan_restore_pending", None)
+                st.session_state.pop("plan_restore_snapshot", None)
+                st.error(str(exc))
+            except requests.RequestException:
+                recovery_rerun_panel()
+
+
 def build_project_active_chain(calc_df):
     """สร้างเวลาลูกโซ่สำหรับ Project Master ด้วยกฎเดียวกับตารางสั่งผลิต."""
     jobs = calculate_production_chain(calc_df, active_only=True)
@@ -4114,6 +4271,9 @@ def build_project_production_risks(breakdown, plan_rows, forecast_by_id, product
             continue
         late_hours = (finish - due).total_seconds() / 3600.0
         late_text = f"{late_hours:.3g}" if late_hours < 0.1 else f"{late_hours:,.1f}"
+        starts = [first_valid_datetime(forecast_by_id.get(safe_int(row.get("ID"), 0), {}).get("_start"))
+                  for row in pending]
+        start = min(starts) if starts and all(stamp is not None for stamp in starts) else None
         process_labels = [f"{safe_str(row.get('ขั้นตอน (Step)'), 'ไม่ระบุ Process')} — "
                           f"{safe_str(row.get('เลือกเครื่องจักร'), 'ไม่ระบุเครื่อง')}" for row in pending]
         notes = []
@@ -4126,6 +4286,7 @@ def build_project_production_risks(breakdown, plan_rows, forecast_by_id, product
         shown = {"แผนงาน": drawing.get("แผนงาน"), "Drawing": drawing.get("Drawing"),
                  "สถานะ Drawing": drawing.get("สถานะ Drawing"),
                  "กำหนดจบ Production": format_tpc_report_datetime(due),
+                 "คาดเริ่มขึ้นงานตามคิว": format_tpc_report_datetime(start) if start is not None else "ยังคำนวณเวลาเริ่มไม่ครบ",
                  "คาดจบผลิตตามคิว": format_tpc_report_datetime(finish),
                  "เกินกำหนด (ชม.ปฏิทิน)": ("อย่างน้อย " if incomplete else "") + late_text,
                  "Process ที่เหลือ": len(pending), "Process / เครื่องที่ยังไม่เสร็จ": " ; ".join(process_labels),
@@ -4142,6 +4303,7 @@ def render_project_department_drawings(breakdown, plan_code, production_risks):
     st.markdown(f"**ฝ่ายผลิต - Drawing คาดไม่ทัน Production {len(risk_rows)} ใบ**")
     st.caption("แสดงเฉพาะ Drawing ที่มี Process ผลิตคาดจบเกินกำหนด Production เรียงช้าที่สุดก่อน หนึ่งแถวต่อ Drawing เพื่อพิจารณาส่งจ้างภายนอก ไม่รวมใบที่ยังทันกำหนด")
     st.caption("วันจบใช้ผลลูกโซ่เดียวกับกราฟ รวมการรอ Process ก่อนหน้า; ชั่วโมงเกินเป็นเวลาปฏิทิน รวมกลางคืน/วันหยุด ไม่ใช่ชั่วโมงผลิต และยังไม่รวมเวลาตรวจ QC/ขนส่ง")
+    st.caption("คาดเริ่มขึ้นงานตามคิว คือเวลาเริ่มเร็วที่สุดของ Process ที่ยังไม่เสร็จใน Drawing นั้น หากเวลาเริ่มยังคำนวณไม่ครบจะแจ้งไว้")
     if risk_rows:
         with st.expander("Drawing ที่ควรพิจารณาส่งจ้างภายนอก", expanded=True):
             render_project_evidence_table(risk_rows)
@@ -5464,6 +5626,8 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
         if is_admin and not read_only:
             render_plan_recovery_center(calc_df, master_df, pd.DataFrame(columns=["แผนงาน"]))
         return
+    if is_admin and not read_only:
+        render_plan_master_restore()
     delete_feedback = None if read_only else st.session_state.pop("project_master_delete_feedback", None)
     if delete_feedback:
         if delete_feedback.get("deleted"):
