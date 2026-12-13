@@ -12084,7 +12084,7 @@ def parse_tpc_excel(content):
                 col_number = 0
                 for letter in col:
                     col_number = col_number * 26 + ord(letter) - 64
-                relevant = address in ("D5", "D6", "B7") or row == 9 and 2 <= col_number <= 15 or row >= 10 and col_number >= 2
+                relevant = address in ("D5", "D6", "B7") or row == 9 and 2 <= col_number <= 16 or row >= 10 and col_number >= 2
                 if not relevant:
                     continue
                 if cell.find("m:f", ns) is not None:
@@ -12102,8 +12102,8 @@ def parse_tpc_excel(content):
                 elif kind in ("b", "e", "d") and value:
                     raise ValueError(f"ช่อง {address}: รูปแบบข้อมูลไม่ถูกต้อง")
                 value = str(value).strip()
-                if row >= 10 and col_number > 15 and value:
-                    raise ValueError("รองรับสูงสุด 6 Process ในคอลัมน์ B–O กรุณาตรวจข้อมูลที่เพิ่มนอกตาราง")
+                if row >= 10 and col_number > 16 and value:
+                    raise ValueError("รองรับสูงสุด 6 Process กรุณาตรวจข้อมูลที่เพิ่มนอกตาราง")
                 if row > 209 and value:
                     raise ValueError("รองรับข้อมูลแถว 10–209 เท่านั้น กรุณาแยกไฟล์เมื่อเกิน 200 Drawing")
                 if address in cells:
@@ -12114,14 +12114,22 @@ def parse_tpc_excel(content):
     expected_headers = ["Drawing *", "จำนวนชิ้น *"]
     for number in range(1, 7):
         expected_headers.extend([f"เครื่อง Process {number}", f"เวลา P{number}\n(นาที)"])
-    actual_headers = [cells.get(f"{chr(66+i)}9", "").replace("\r\n", "\n") for i in range(14)]
+    actual_headers = [cells.get(f"{chr(66+i)}9", "").replace("\r\n", "\n") for i in range(15)]
     if any("(ชม.)" in header for header in actual_headers) or not cells.get("B7", "").startswith("เวลาทุกช่องเป็นนาที"):
         raise ValueError("กรุณาใช้แบบฟอร์ม Excel รุ่นหน่วยนาที ไฟล์เดิมหน่วยชั่วโมงต้องแปลงค่าก่อน ไม่เปลี่ยนเฉพาะหัวตาราง")
-    if actual_headers != expected_headers:
+    row_material = actual_headers == ["Drawing *", "วัสดุ", *expected_headers[1:]]
+    if not row_material and actual_headers != [*expected_headers, ""]:
         raise ValueError("หัวตารางไม่ตรงแบบฟอร์ม TPC กรุณาอย่าย้าย/เปลี่ยนชื่อคอลัมน์")
-    plan, material = cells.get("D5", ""), cells.get("D6", "")
-    if not plan or len(plan) > 100 or len(material) > 100:
+    plan = cells.get("D5", "")
+    material = "" if row_material else cells.get("D6", "")
+    if not plan or len(plan) > 100:
         raise ValueError("กรุณากรอกเลขแผนที่ D5 (ไม่เกิน 100 ตัวอักษร)")
+    if len(material) > 100:
+        raise ValueError("วัสดุร่วมในฟอร์มเดิมที่ D6 ต้องไม่เกิน 100 ตัวอักษร")
+    if row_material and cells.get("D6", ""):
+        raise ValueError("ฟอร์มนี้ใช้วัสดุต่อ Drawing กรุณาย้ายวัสดุจาก D6 ไปช่องวัสดุของแต่ละแถว")
+    last_col = 80 if row_material else 79
+    qty_index = 2 if row_material else 1
     rows, seen = [], set()
     def number(value, address):
         try:
@@ -12132,32 +12140,38 @@ def parse_tpc_excel(content):
             raise ValueError(f"ช่อง {address}: ตัวเลขไม่ถูกต้อง")
         return parsed
     for row in range(10, 210):
-        values = [cells.get(f"{chr(col)}{row}", "") for col in range(66, 80)]
+        if not row_material and cells.get(f"P{row}", ""):
+            raise ValueError(f"แถว {row}: ฟอร์มเดิมรองรับคอลัมน์ B–O เท่านั้น กรุณาตรวจข้อมูลนอกตาราง")
+        values = [cells.get(f"{chr(col)}{row}", "") for col in range(66, last_col+1)]
         if not any(values):
             continue
         drawing = values[0]
         if not drawing or len(drawing) > 250 or drawing.casefold() in seen:
             raise ValueError(f"แถว {row}: Drawing ว่าง ยาวเกิน 250 ตัวอักษร หรือซ้ำในไฟล์")
         seen.add(drawing.casefold())
-        qty = number(values[1], f"C{row}")
+        drawing_material = values[1] if row_material else material
+        if len(drawing_material) > 100:
+            raise ValueError(f"แถว {row}: วัสดุต้องไม่เกิน 100 ตัวอักษร")
+        qty = number(values[qty_index], f"{chr(66+qty_index)}{row}")
         if qty != qty.to_integral_value() or not 1 <= qty <= 1000000:
             raise ValueError(f"แถว {row}: จำนวนชิ้นต้องเป็นจำนวนเต็มบวก")
         stages, ended = [], False
         for i in range(6):
-            machine, minutes_text = values[2+2*i:4+2*i]
+            machine, minutes_text = values[qty_index+1+2*i:qty_index+3+2*i]
             if not machine and not minutes_text:
                 ended = True
                 continue
             if ended or machine not in MACHINE_LIST or not minutes_text:
                 raise ValueError(f"แถว {row} Process {i+1}: เลือกเครื่องและใส่เวลาให้ครบ เรียง Process โดยไม่เว้นช่อง")
-            minutes = number(minutes_text, f"{chr(69+2*i)}{row}")
+            minutes = number(minutes_text, f"{chr(68+qty_index+2*i)}{row}")
             if not Decimal('0.000001') <= minutes <= 6000000:
                 raise ValueError(f"แถว {row} Process {i+1}: เวลาต้องมากกว่า 0 และไม่เกิน 6,000,000 นาที")
             minutes = minutes.quantize(Decimal('0.000001'))
             stages.append({"machine_name": machine, "minutes": float(minutes)})
         if not stages:
             raise ValueError(f"แถว {row}: ต้องมีอย่างน้อยหนึ่ง Process")
-        rows.append({"excel_row": row, "drawing_name": drawing, "qty": int(qty), "stages": stages})
+        rows.append({"excel_row": row, "drawing_name": drawing, "material": drawing_material,
+                     "qty": int(qty), "stages": stages})
     if not rows:
         raise ValueError("ยังไม่มี Drawing ในแท็บ ‘กรอกข้อมูล’ เริ่มกรอกที่แถว 10")
     return {"plan_code": plan, "material": material, "rows": rows}
@@ -12177,8 +12191,8 @@ def excel_import_command(action, payload):
         raise ValueError("ยังยืนยันผลจากฐานข้อมูลไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ") from exc
     if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
         raise ValueError(result.get("message", "นำเข้าไม่สำเร็จ") if isinstance(result, dict) else "คำตอบจากฐานข้อมูลไม่ถูกต้อง")
-    if action == "preview" and safe_int(result.get("import_version"), 0) < 2:
-        raise ValueError("กรุณารัน TPC_Excel_Import_Setup.sql รุ่นล่าสุดที่แยก Setup ก่อนนำเข้า")
+    if action == "preview" and safe_int(result.get("import_version"), 0) < 3:
+        raise ValueError("กรุณารัน TPC_Excel_Material_Per_Drawing_Setup.sql ก่อน เพื่อรองรับวัสดุแยกแต่ละ Drawing")
     return result
 
 
@@ -12189,6 +12203,7 @@ def render_tpc_excel_import():
         if not st.checkbox("เปิดนำเข้า Excel", key="excel_import_open"):
             return
         st.caption("ใช้ฟอร์มหน่วยนาที แท็บ ‘กรอกข้อมูล’ • เช่น 1 ชั่วโมง 30 นาที กรอก 90 • เวลารวมทุกชิ้นและ Setup แล้ว ไม่คูณจำนวนซ้ำ")
+        st.caption("ฟอร์มใหม่เรียง Drawing → วัสดุ → จำนวนชิ้น → Process 1–6 กรอกวัสดุแยกแต่ละแถว ไม่มีวัสดุร่วมด้านบน")
         uploaded = st.file_uploader("เลือกไฟล์ Excel ที่กรอกแล้ว (.xlsx)", type=["xlsx"], key="excel_import_file")
         if uploaded is None:
             return
@@ -12198,11 +12213,12 @@ def render_tpc_excel_import():
         if not state or state.get("file_hash") != file_hash:
             state = {"file_hash": file_hash, "request_key": str(uuid.uuid4())}
             st.session_state["_tpc_excel_import"] = state
-        if state.get("input_unit") != "minutes":
+        if state.get("input_unit") != "minutes" or state.get("material_format") != "per_drawing_v3":
             state.pop("preview", None)
             state.pop("payload", None)
             state["input_unit"] = "minutes"
-        if state.get("preview") and (safe_int(state["preview"].get("import_version"), 0) < 2
+            state["material_format"] = "per_drawing_v3"
+        if state.get("preview") and (safe_int(state["preview"].get("import_version"), 0) < 3
                 or state["preview"].get("setup_minutes") != round(float(DEFAULT_SETUP_MINUTES), 6)):
             state.pop("preview", None)
         if state.get("receipt"):
@@ -12241,7 +12257,7 @@ def render_tpc_excel_import():
         st.markdown(f"**แผน {preview['plan_code']} — งานใหม่ {preview['new_count']} / งานเก่าข้าม {preview['same_count']} / ต้องตรวจสอบ {preview['conflict_count']} Drawing**")
         st.caption(f"QC หลังผลิตครบ: {preview['qc_assignee']} • แผนตรวจ {preview['qc_minutes']} นาที • ลำดับงานใหม่ตามแถว Excel")
         st.caption(f"Setup ตาม TPC {preview['setup_minutes']:g} นาทีต่อ Process — แยกจากเวลารวมใน Excel ไม่บวกเพิ่ม")
-        st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "จำนวน": r["qty"],
+        st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "วัสดุ": r["material"], "จำนวน": r["qty"],
             "Process": len(r["stages"]), "ผลตรวจ": {"new": "🟢 งานใหม่", "same": "ข้ามงานเก่า", "conflict": "⚠️ ต้องตรวจสอบ"}[r["kind"]],
             "รายละเอียด": r["reason"]} for r in preview["rows"]]), hide_index=True, use_container_width=True)
         if preview["conflict_count"]:
