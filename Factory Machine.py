@@ -7060,7 +7060,7 @@ def cancel_purchase_cost(item_id, reason):
     return ok, error
 
 MONTHLY_EXPENSE_CATEGORIES = (
-    "ค่าน้ำ", "ค่าไฟ", "ค่าโทรศัพท์/อินเทอร์เน็ต", "ค่ากระดาษ", "อุปกรณ์สำนักงาน",
+    "ค่าน้ำ", "ค่าไฟ", "เชื้อเพลิง (น้ำมัน)", "ค่าโทรศัพท์/อินเทอร์เน็ต", "ค่ากระดาษ", "อุปกรณ์สำนักงาน",
     "ของใช้แม่บ้าน/ทำความสะอาด", "ค่าใช้จ่ายอื่น ๆ",
 )
 MONTHLY_EXPENSE_MONTHS = ("มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
@@ -7122,6 +7122,7 @@ def finish_monthly_expense_request(receipt):
     if receipt.get("committed") is not True:
         raise ValueError("ฐานข้อมูลยังไม่ยืนยันการบันทึก")
     st.session_state.pop("_tpc_expense_pending", None)
+    st.session_state.pop("_tpc_expense_confirmation", None)
     st.session_state.pop("_tpc_expense_print", None)
     st.session_state.pop("_tpc_expense_draft_key", None)
     st.session_state["_tpc_expense_form_version"] = st.session_state.get("_tpc_expense_form_version", 0) + 1
@@ -7196,11 +7197,50 @@ def build_monthly_expense_print_document(report, summary_only, printed_at):
 def render_monthly_expense_print_button(report, summary_only):
     document = build_monthly_expense_print_document(report, summary_only, get_bangkok_now().strftime("%d/%m/%Y %H:%M:%S"))
     encoded = base64.b64encode(document.encode("utf-8")).decode("ascii")
-    label = "พิมพ์สรุปตามตัวกรอง / บันทึก PDF" if summary_only else "พิมพ์สรุปพร้อมรายละเอียดตามตัวกรอง / บันทึก PDF"
+    label = "พิมพ์ / บันทึก PDF"
     components.html("""<button onclick="printMonthlyExpense()" style="background:#b91c1c;color:white;border:0;border-radius:7px;padding:10px 16px;cursor:pointer;font-family:Tahoma,sans-serif">""" + label + """</button>
     <script>function printMonthlyExpense(){const w=window.open('','_blank');if(!w){alert('กรุณาอนุญาต Pop-up เพื่อพิมพ์');return;}
     const doc=new TextDecoder('utf-8').decode(Uint8Array.from(atob('""" + encoded + """'),c=>c.charCodeAt(0)));
     w.document.open();w.document.write(doc);w.document.close();w.focus();setTimeout(()=>w.print(),500);}</script>""", height=55)
+
+
+@st.dialog("ยืนยันบันทึกค่าใช้จ่าย")
+def render_monthly_expense_confirmation(token):
+    draft = st.session_state.get("_tpc_expense_confirmation")
+    if (not st.session_state.get("purchase_authenticated")
+            or st.session_state.get("current_view") != "🛒 จัดซื้อและต้นทุนแผนงาน"
+            or st.session_state.get("purchase_section_v1") != "ค่าใช้จ่ายประจำเดือน"
+            or not draft or draft.get("token") != token or st.session_state.get("_tpc_expense_pending")):
+        st.warning("รายการยืนยันนี้สิ้นสุดแล้ว กรุณาปิดกล่องและตรวจรายการใหม่")
+        return
+    payload = draft["payload"]
+    month = date.fromisoformat(payload["expense_month"])
+    if (draft["form_version"] != st.session_state.get("_tpc_expense_form_version", 0)
+            or payload["request_key"] != st.session_state.get("_tpc_expense_draft_key")
+            or month.year != st.session_state.get("expense_year")
+            or month.month != st.session_state.get("expense_month")):
+        st.warning("ข้อมูลฟอร์มเปลี่ยนแล้ว กรุณาปิดกล่องและกดบันทึกใหม่")
+        return
+    st.write("ตรวจสอบข้อมูลก่อนยืนยันบันทึก")
+    rows = [
+        {"ข้อมูล": "เดือนค่าใช้จ่าย", "รายละเอียด": f"{MONTHLY_EXPENSE_MONTHS[month.month-1]} {month.year}"},
+        {"ข้อมูล": "วันที่ในบิล/เอกสาร", "รายละเอียด": date.fromisoformat(payload["document_date"]).strftime("%d/%m/%Y")},
+        {"ข้อมูล": "หมวดค่าใช้จ่าย", "รายละเอียด": payload["category"]},
+        {"ข้อมูล": "รายการ", "รายละเอียด": payload["description"]},
+    ]
+    if payload["document_no"]:
+        rows.append({"ข้อมูล": "เลขที่บิล/เอกสาร", "รายละเอียด": payload["document_no"]})
+    if payload["note"]:
+        rows.append({"ข้อมูล": "หมายเหตุ", "รายละเอียด": payload["note"]})
+    st.table(pd.DataFrame(rows))
+    st.metric("ยอดจ่ายรวม VAT ตามบิล", monthly_expense_money(payload["amount_cents"]) + " บาท")
+    yes, no = st.columns(2)
+    if yes.button("ยืนยันบันทึก", type="primary", use_container_width=True, key="expense_confirm_save_" + token):
+        if submit_monthly_expense_request("create", payload):
+            st.rerun()
+    if no.button("กลับไปแก้ไข", use_container_width=True, key="expense_confirm_back_" + token):
+        st.session_state.pop("_tpc_expense_confirmation", None)
+        st.rerun()
 
 
 @st.fragment
@@ -7208,6 +7248,10 @@ def render_monthly_expenses():
     if (not st.session_state.get("purchase_authenticated")
             or st.session_state.get("current_view") != "🛒 จัดซื้อและต้นทุนแผนงาน"):
         return
+    # A normal page/form rerun dismisses any old unconfirmed snapshot. Dialog-only
+    # reruns keep their frozen payload until Confirm, Back, or a full rerun.
+    st.session_state.pop("_tpc_expense_confirmation", None)
+    confirmation_token = None
     st.markdown("### ค่าใช้จ่ายประจำเดือน")
     st.caption("บันทึกยอดจ่ายรวม VAT ตามบิล ค่าใช้จ่ายส่วนกลางนี้ยังไม่กระจายเข้าต้นทุนแผนผลิต")
     notice = st.session_state.pop("_tpc_expense_notice", None)
@@ -7287,9 +7331,7 @@ def render_monthly_expenses():
                 category = a.selectbox("หมวดค่าใช้จ่าย *", MONTHLY_EXPENSE_CATEGORIES)
                 document_date = b.date_input("วันที่ในบิล/เอกสาร *", value=now, min_value=date(2000,1,1), max_value=date(2100,12,31), format="DD/MM/YYYY")
                 description = st.text_input("รายละเอียดค่าใช้จ่าย *", max_chars=500)
-                a, b = st.columns(2)
-                vendor = a.text_input("ผู้ขาย/ผู้รับเงิน", max_chars=200)
-                document_no = b.text_input("เลขที่บิล/เอกสาร", max_chars=100)
+                document_no = st.text_input("เลขที่บิล/เอกสาร", max_chars=100)
                 amount = st.number_input("ยอดจ่ายรวม VAT ตามบิล (บาท) *", min_value=0.0, max_value=999999999.99, step=1.0, format="%.2f")
                 note = st.text_area("หมายเหตุ", max_chars=2000)
                 saved = st.form_submit_button("บันทึกค่าใช้จ่าย", type="primary", use_container_width=True)
@@ -7299,10 +7341,11 @@ def render_monthly_expenses():
                         raise ValueError("กรุณาระบุรายละเอียดค่าใช้จ่ายและวันที่เอกสาร")
                     payload = {"request_key": st.session_state["_tpc_expense_draft_key"], "expense_month": date(int(year),month,1).isoformat(),
                         "document_date": document_date.isoformat(), "category": category, "description": description.strip(),
-                        "payee": vendor.strip(), "document_no": document_no.strip(), "amount_cents": monthly_expense_cents(amount),
+                        "payee": "", "document_no": document_no.strip(), "amount_cents": monthly_expense_cents(amount),
                         "note": note.strip(), "actor": safe_str(st.session_state.get("username"), "purchase_manager")[:100]}
-                    if submit_monthly_expense_request("create", payload):
-                        st.rerun()
+                    confirmation_token = str(uuid.uuid4())
+                    st.session_state["_tpc_expense_confirmation"] = {
+                        "token": confirmation_token, "payload": payload, "form_version": version}
                 except ValueError as exc:
                     st.error(str(exc))
 
@@ -7335,8 +7378,7 @@ def render_monthly_expenses():
                     st.rerun()
 
     st.markdown("#### พิมพ์ / บันทึก PDF")
-    st.caption("ใช้ปี เดือน หมวด และผู้ขายตามตัวกรองด้านบน ยอดพิมพ์ไม่รวมรายการยกเลิก")
-    render_monthly_expense_print_button(report, True)
+    st.caption("พิมพ์สรุปยอดพร้อมรายละเอียดทั้งหมดตามปี เดือน หมวด และผู้ขายที่กรอง ยอดรวมไม่นับรายการยกเลิก")
     full_report = report if offset == 0 and len(report["rows"]) == report["visible_count"] else cached_print
     if full_report:
         render_monthly_expense_print_button(full_report, False)
@@ -7351,6 +7393,10 @@ def render_monthly_expenses():
             st.rerun()
         except (ValueError, requests.RequestException) as exc:
             st.error(str(exc))
+
+
+    if confirmation_token is not None:
+        render_monthly_expense_confirmation(confirmation_token)
 
 
 PURCHASE_REPORT_KINDS = {
