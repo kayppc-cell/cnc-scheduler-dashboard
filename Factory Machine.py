@@ -6999,6 +6999,9 @@ def render_work_order_readonly(source_df, precomputed_chain=None):
 # =========================================================
 PURCHASE_TABLE = "cnc_purchase_costs"
 
+def purchase_cost_type_label(value):
+    return {"วัตถุดิบ": "Material", "Part มาตรฐาน": "Standard Part"}.get(value, value)
+
 def purchase_request(method, params=None, payload=None):
     """เรียกตารางต้นทุนโดยไม่ผูกกับตรรกะคิว/Step ของ cnc_jobs"""
     try:
@@ -7025,12 +7028,20 @@ def purchase_request(method, params=None, payload=None):
 
 @st.cache_data(ttl=10, show_spinner=False)
 def fetch_purchase_costs():
-    ok, error, data = purchase_request(
-        "GET", params={"select": "*", "order": "created_at.desc,id.desc"}
-    )
-    if not ok:
-        return pd.DataFrame(), error
-    result = pd.DataFrame(data or [])
+    data = []
+    last_id = 0
+    while True:
+        ok, error, page = purchase_request("GET", params={"select": "*", "order": "id.asc", "id": f"gt.{last_id}", "limit": 500})
+        if not ok or not isinstance(page, list):
+            return pd.DataFrame(), error or "ข้อมูลต้นทุนไม่ถูกต้อง"
+        if not page:
+            break
+        next_id = max(safe_int(row.get("id")) for row in page)
+        if next_id <= last_id:
+            return pd.DataFrame(), "ลำดับข้อมูลต้นทุนไม่ถูกต้อง"
+        data.extend(page)
+        last_id = next_id
+    result = pd.DataFrame(data)
     numeric_cols = ["qty", "unit_price", "actual_qty", "actual_unit_price"]
     for col in numeric_cols:
         if col not in result.columns:
@@ -7536,7 +7547,7 @@ def build_purchase_summary_print_document(report, summary_only, printed_at):
     th{{background:#dce5ef}}.details{{table-layout:fixed}}.num{{text-align:right;white-space:nowrap}}thead{{display:table-header-group}}tbody,tr{{break-inside:avoid;page-break-inside:avoid}}.cancelled{{background:#f3f3f3;color:#666}}</style></head><body>
     <h1>{esc(PURCHASE_REPORT_TITLES[report['kind']])}</h1><p>แผนงาน: {esc(plans)} | ผู้ขาย/ผู้รับจ้าง: {esc(suppliers)}</p>
     <p>ตัวกรองด่วน: {esc(quick)} | ค้นหา: {esc(filters['keyword'] or 'ไม่ได้ระบุ')} | จัดทำเมื่อ {esc(printed_at)}</p>
-    <p>ข้อมูลสะสมตามรายการจัดซื้อประเภท {esc(report['item_type'])} ยอดรับ/ใช้จริงยังไม่ใช่ยอดชำระเงิน รายการยกเลิกไม่นับรวมยอด</p>
+    <p>ข้อมูลสะสมตามรายการจัดซื้อประเภท {esc(purchase_cost_type_label(report['item_type']))} ยอดรับ/ใช้จริงยังไม่ใช่ยอดชำระเงิน รายการยกเลิกไม่นับรวมยอด</p>
     <table width="100%" border="1" cellspacing="0" cellpadding="5"><thead><tr><th>แผนงาน</th><th>จำนวนรายการ</th><th>ยอดสั่งซื้อ (บาท)</th><th>ต้นทุนรับ/ใช้จริง (บาท)</th><th>คงเหลือตามยอดสั่ง (บาท)</th></tr></thead><tbody>{''.join(summary)}</tbody></table>
     <p><b>รวม {totals['plan_count']:,} แผน / {totals['record_count']:,} รายการ: ยอดสั่งซื้อ {purchase_report_money(totals['ordered_cents'])} บาท | รับ/ใช้จริง {purchase_report_money(totals['actual_cents'])} บาท | คงเหลือ {purchase_report_money(totals['remaining_cents'])} บาท</b></p>
     {warnings}{detail}</body></html>"""
@@ -7645,6 +7656,531 @@ def render_purchase_summary_report(kind):
                 st.error(str(exc))
 
 
+# PR/PO document purchasing. Money is stored as integer satang; PR never enters PO cost totals.
+PURCHASE_DOCUMENT_TYPES = ('วัตถุดิบ', 'Part มาตรฐาน', 'งานจ้าง Maker', 'Tool/วัสดุสิ้นเปลือง', 'ค่าใช้จ่ายอื่น')
+PURCHASE_DOCUMENT_MONEY = ('pr_base', 'pr_vat', 'pr_total', 'po_base', 'po_vat', 'po_total',
+                           'actual_base', 'actual_vat', 'actual_total', 'remaining')
+PURCHASE_DOCUMENT_LABELS = ('PR ก่อน VAT', 'VAT ของ PR', 'PR รวม VAT', 'PO ก่อน VAT', 'VAT ของ PO', 'PO รวม VAT',
+                            'รับ/ใช้จริงก่อน VAT', 'VAT รับ/ใช้จริง', 'รับ/ใช้จริงรวม VAT', 'PO คงเหลือรวม VAT')
+
+
+class TPCPurchaseDocumentRejected(ValueError):
+    pass
+
+
+def purchase_document_cents(value):
+    from decimal import Decimal, InvalidOperation
+    try:
+        text = str(value).strip()
+        if not re.fullmatch(r'(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]{1,2})?', text):
+            raise ValueError('กรุณากรอกยอดเงิน เช่น 1250.50 หรือ 1,250.50 โดยมีทศนิยมไม่เกิน 2 ตำแหน่ง')
+        amount = Decimal(text.replace(',', ''))
+        if not amount.is_finite() or not 0 <= amount <= Decimal('999999999.99') or amount * 100 != (amount * 100).to_integral_value():
+            raise ValueError('ยอดเงินต้องเป็น 0–999,999,999.99 บาท และมีทศนิยมไม่เกิน 2 ตำแหน่ง')
+        return int(amount * 100)
+    except (InvalidOperation, TypeError) as exc:
+        raise ValueError('กรุณากรอกยอดเงินเป็นตัวเลข เช่น 1250.50') from exc
+
+
+def purchase_document_guard():
+    if (not st.session_state.get('purchase_authenticated')
+            or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'):
+        raise TPCPurchaseDocumentRejected('กรุณาเข้าสู่โมดูลจัดซื้อก่อน')
+
+
+def purchase_document_command(action, data):
+    purchase_document_guard()
+    if action not in ('report', 'detail', 'create', 'actual', 'cancel', 'attach', 'status'):
+        raise TPCPurchaseDocumentRejected('คำสั่งเอกสารไม่ถูกต้อง')
+    try:
+        headers = flow_api_headers(write=True)
+    except ValueError as exc:
+        raise TPCPurchaseDocumentRejected(str(exc)) from exc
+    response = requests.post(st.secrets['SUPABASE_URL'].rstrip('/') + '/rest/v1/rpc/tpc_purchase_document_command',
+                             headers=headers, json={'p_action': action, 'p_data': data}, timeout=25)
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise ValueError('ยังยืนยันผลเอกสารไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ') from exc
+    if response.status_code in (400, 401, 403, 404, 409, 422):
+        if response.status_code == 404:
+            raise TPCPurchaseDocumentRejected('กรุณารัน TPC_Purchase_Documents_Setup.sql ก่อนใช้งานครั้งแรก')
+        raise TPCPurchaseDocumentRejected(result.get('message', 'ฐานข้อมูลปฏิเสธคำขอ') if isinstance(result, dict) else 'ฐานข้อมูลปฏิเสธคำขอ')
+    if response.status_code != 200 or not isinstance(result, dict) or result.get('ok') is not True or result.get('document_version') != 1:
+        raise ValueError('ยังยืนยันผลเอกสารไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ')
+    return result
+
+
+def purchase_document_finish(receipt):
+    if receipt.get('committed') is not True:
+        return False
+    st.session_state.pop('_tpc_purchase_doc_pending', None)
+    st.session_state.pop('_tpc_purchase_doc_confirmation', None)
+    st.session_state.pop('_tpc_purchase_doc_upload', None)
+    st.session_state['_tpc_purchase_doc_selected'] = receipt['id']
+    st.session_state['_tpc_purchase_doc_form_version'] = st.session_state.get('_tpc_purchase_doc_form_version', 0) + 1
+    st.session_state['_tpc_purchase_doc_notice'] = 'บันทึกเอกสารเรียบร้อยแล้ว'
+    fetch_purchase_costs.clear()
+    return True
+
+
+def submit_purchase_document(action, data):
+    purchase_document_guard()
+    pending = st.session_state.get('_tpc_purchase_doc_pending')
+    if pending and (pending['action'] != action or pending['data'] != data):
+        st.error('กรุณาตรวจผลคำขอเดิมก่อนทำรายการใหม่')
+        return False
+    st.session_state['_tpc_purchase_doc_pending'] = {'action': action, 'data': data}
+    try:
+        return purchase_document_finish(purchase_document_command(action, data))
+    except TPCPurchaseDocumentRejected as exc:
+        st.session_state.pop('_tpc_purchase_doc_pending', None)
+        st.session_state.pop('_tpc_purchase_doc_confirmation', None)
+        st.error(str(exc))
+    except (ValueError, requests.RequestException):
+        st.session_state['_tpc_purchase_doc_notice'] = 'ยังยืนยันผลไม่ได้ กรุณาตรวจผลคำขอเดิมก่อนทำรายการต่อ'
+        st.rerun()
+    return False
+
+
+def purchase_document_allocation_rows(edited):
+    rows = []
+    seen = set()
+    reverse = {purchase_cost_type_label(k): k for k in PURCHASE_DOCUMENT_TYPES}
+    for item in edited.to_dict('records'):
+        plan_value = item.get('แผนงาน')
+        plan = plan_value.strip() if isinstance(plan_value, str) else ''
+        kind = reverse.get(item.get('ประเภทต้นทุน'))
+        if not plan or len(plan) > 100 or kind is None:
+            raise ValueError('กรุณากรอกแผนงานและประเภทต้นทุนให้ครบทุกแถว')
+        key = (plan, kind)
+        if key in seen:
+            raise ValueError('แผนและประเภทต้นทุนซ้ำกัน กรุณารวมยอดไว้แถวเดียว')
+        seen.add(key)
+        base = purchase_document_cents(item.get('ก่อน VAT (บาท)'))
+        vat = purchase_document_cents(item.get('VAT (บาท)'))
+        if base + vat == 0:
+            raise ValueError('ยอดรวมของแต่ละแถวต้องมากกว่า 0')
+        rows.append({'plan_code': plan, 'item_type': kind, 'base_cents': base, 'vat_cents': vat})
+    if not 1 <= len(rows) <= 200:
+        raise ValueError('แบ่งยอดได้ 1–200 แถวต่อเอกสาร')
+    return rows
+
+
+@st.dialog('ยืนยันเอกสาร PR/PO')
+def render_purchase_document_confirmation(token):
+    if (not st.session_state.get('purchase_authenticated') or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'
+            or st.session_state.get('purchase_section_v1') != 'ต้นทุนแผนงาน'
+            or st.session_state.get('purchase_document_workspace') != 'บันทึก PR/PO'):
+        st.info('กรุณาเปิดแบบฟอร์มเอกสารใหม่')
+        return
+    state = st.session_state.get('_tpc_purchase_doc_confirmation')
+    if (not state or state['token'] != token or st.session_state.get('_tpc_purchase_doc_pending')
+            or state.get('form_version') != st.session_state.get('_tpc_purchase_doc_form_version', 0)):
+        st.info('กรุณาเปิดแบบฟอร์มใหม่')
+        return
+    data = state['data']
+    st.write(f"{data['doc_type']} {data['document_no']} | {data['document_date']}")
+    if data.get('pr_number'):
+        st.write('อ้างอิง PR '+data['pr_number'])
+    st.dataframe(pd.DataFrame([{'แผนงาน': r['plan_code'], 'ประเภท': purchase_cost_type_label(r['item_type']),
+        'ก่อน VAT': purchase_report_money(r['base_cents']), 'VAT': purchase_report_money(r['vat_cents']),
+        'รวม VAT': purchase_report_money(r['base_cents'] + r['vat_cents'])} for r in data['allocations']]), hide_index=True)
+    st.write(f"ก่อน VAT {purchase_report_money(data['base_cents'])} + VAT {purchase_report_money(data['vat_cents'])} = {purchase_report_money(data['base_cents'] + data['vat_cents'])} บาท")
+    left, right = st.columns(2)
+    if left.button('ยืนยันบันทึกเอกสาร', type='primary', key='purchase_doc_confirm'):
+        if submit_purchase_document('create', data):
+            st.rerun()
+    if right.button('กลับไปแก้ไข', key='purchase_doc_back'):
+        st.session_state.pop('_tpc_purchase_doc_confirmation', None)
+        st.rerun()
+
+
+def render_purchase_document_pending():
+    pending = st.session_state.get('_tpc_purchase_doc_pending')
+    if not pending:
+        return False
+    st.warning('มีคำขอที่ยังยืนยันผลไม่ได้ แบบฟอร์มใหม่จะเปิดหลังตรวจผลคำขอนี้')
+    if st.button('ตรวจผลคำขอเดิม', key='purchase_doc_check'):
+        try:
+            result = purchase_document_command('status', {'request_key': pending['data']['request_key']})
+            if purchase_document_finish(result):
+                st.rerun()
+            st.info('ยังไม่พบผลบันทึก กดส่งคำขอเดิมซ้ำได้ ระบบใช้รหัสเดิมเพื่อป้องกันบันทึกซ้ำ')
+        except (ValueError, requests.RequestException):
+            st.error('ยังตรวจผลไม่ได้ กรุณาลองตรวจอีกครั้ง')
+    if st.button('ส่งคำขอเดิมอีกครั้ง', key='purchase_doc_retry'):
+        if submit_purchase_document(pending['action'], pending['data']):
+            st.rerun()
+    return True
+
+
+def render_purchase_document_entry():
+    st.markdown('### บันทึกตามเอกสาร PR/PO')
+    st.caption('ไม่ต้องคีย์รายการวัสดุทีละชิ้น แนบ Excel/PDF รายการต้นฉบับได้หลังบันทึกเอกสาร')
+    st.session_state.pop('_tpc_purchase_doc_confirmation', None)
+    version = st.session_state.get('_tpc_purchase_doc_form_version', 0)
+    doctype = st.radio('ประเภทเอกสาร', ('PR', 'PO'), horizontal=True, key=f'purchase_doc_type_{version}')
+    pr_id = None
+    if doctype == 'PO' and st.checkbox('อ้างอิง PR ที่บันทึกไว้', key=f'purchase_doc_link_{version}'):
+        search = st.text_input('ค้นหา PR ด้วยเลขเอกสารหรือแผน', key=f'purchase_doc_pr_search_{version}', max_chars=250)
+        try:
+            options = purchase_document_command('report', {'doc_type': 'PR', 'keyword': search, 'limit': 200})
+            prs = {r['document_id']: r for r in options['rows']}
+            if not prs:
+                st.info('ไม่พบ PR ที่ยังใช้งานอยู่ กรุณาบันทึก PR ก่อน หรือเอาเครื่องหมายอ้างอิงออก')
+                return
+            if options['count'] > len(options['rows']):
+                st.caption('แสดง PR จาก 200 แถวแรก กรุณาระบุเลขเอกสารให้เจาะจง')
+            pr_id = st.selectbox('เลือก PR', list(prs), format_func=lambda k: prs[k]['document_no'] + ' | ' + prs[k]['document_date'], key=f'purchase_doc_pr_{version}')
+        except (ValueError, requests.RequestException) as exc:
+            st.error(str(exc))
+            return
+    with st.form(f'purchase_document_entry_{version}'):
+        a, b, c = st.columns(3)
+        number = a.text_input('เลขที่เอกสาร *', max_chars=100)
+        docdate = b.date_input('วันที่เอกสาร *', value=get_bangkok_now().date())
+        supplier = c.text_input('ผู้ขาย/ผู้รับจ้าง', max_chars=250)
+        left, right = st.columns(2)
+        base = left.text_input('ยอดก่อน VAT ทั้งเอกสาร (บาท) *', value='0.00')
+        vat = right.text_input('VAT ทั้งเอกสาร (บาท) *', value='0.00')
+        st.caption('กรอกยอด VAT ตามเอกสาร ถ้าไม่มี VAT ให้กรอก 0 | ถ้าใช้แผนเดียว กรอกเพียงแถวเดียว')
+        edited = st.data_editor(pd.DataFrame([{'แผนงาน': '', 'ประเภทต้นทุน': 'Material', 'ก่อน VAT (บาท)': '0.00', 'VAT (บาท)': '0.00'}]),
+            num_rows='dynamic', hide_index=True, use_container_width=True, key=f'purchase_doc_alloc_{version}',
+            column_config={'แผนงาน': st.column_config.TextColumn(required=True),
+                'ประเภทต้นทุน': st.column_config.SelectboxColumn(options=[purchase_cost_type_label(k) for k in PURCHASE_DOCUMENT_TYPES], required=True),
+                'ก่อน VAT (บาท)': st.column_config.TextColumn(required=True), 'VAT (บาท)': st.column_config.TextColumn(required=True)})
+        note = st.text_area('หมายเหตุ', max_chars=2000)
+        saved = st.form_submit_button('บันทึกเอกสาร', type='primary', use_container_width=True)
+    if saved:
+        try:
+            if not number.strip():
+                raise ValueError('กรุณากรอกเลขที่เอกสาร')
+            allocations = purchase_document_allocation_rows(edited)
+            base_cents, vat_cents = purchase_document_cents(base), purchase_document_cents(vat)
+            if base_cents != sum(r['base_cents'] for r in allocations) or vat_cents != sum(r['vat_cents'] for r in allocations):
+                raise ValueError('ยอดก่อน VAT และ VAT ที่แบ่งแต่ละแผน ต้องรวมตรงกับยอดทั้งเอกสาร')
+            data = {'request_key': str(uuid.uuid4()), 'doc_type': doctype, 'document_no': number.strip(),
+                'document_date': docdate.isoformat(), 'supplier': supplier.strip(), 'base_cents': base_cents, 'vat_cents': vat_cents,
+                'pr_document_id': pr_id, 'pr_number': prs[pr_id]['document_no'] if pr_id else '', 'allocations': allocations, 'note': note,
+                'actor': safe_str(st.session_state.get('username'), 'purchase_manager')[:100]}
+            token = str(uuid.uuid4())
+            st.session_state['_tpc_purchase_doc_confirmation'] = {'token': token, 'data': data, 'form_version': version}
+            render_purchase_document_confirmation(token)
+        except ValueError as exc:
+            st.error(str(exc))
+
+
+def purchase_document_display_rows(rows):
+    result = []
+    for r in rows:
+        result.append({'ประเภท': r['doc_type'], 'เลขที่เอกสาร': r['document_no'],
+            'วันที่เอกสาร': datetime.strptime(r['document_date'], '%Y-%m-%d').strftime('%d/%m/%Y'),
+            'แผนงาน': r['plan_code'], 'ประเภทต้นทุน': purchase_cost_type_label(r['item_type']),
+            'ผู้ขาย/ผู้รับจ้าง': r['supplier'], 'อ้างอิง PR': r['pr_number'],
+            'ก่อน VAT': purchase_report_money(r['base_cents']), 'VAT': purchase_report_money(r['vat_cents']),
+            'รวม VAT': purchase_report_money(r['total_cents']),
+            'รับ/ใช้จริงก่อน VAT': purchase_report_money(r['actual_base_cents']) if r['doc_type'] == 'PO' else '—',
+            'VAT รับ/ใช้จริง': purchase_report_money(r['actual_vat_cents']) if r['doc_type'] == 'PO' else '—',
+            'รับ/ใช้จริงรวม VAT': purchase_report_money(r['actual_total_cents']) if r['doc_type'] == 'PO' else '—',
+            'สถานะ': 'ยกเลิก' if r['status'] == 'cancelled' else 'ใช้งาน', 'หมายเหตุ': r.get('note', '')})
+    return result
+
+
+def purchase_document_group_rows(report):
+    return [{'แผนงาน': r['plan_code'], 'ประเภทต้นทุน': purchase_cost_type_label(r['item_type']),
+             **{label: purchase_report_money(r[key]) for key, label in zip(PURCHASE_DOCUMENT_MONEY, PURCHASE_DOCUMENT_LABELS)}} for r in report['groups']]
+
+
+def build_purchase_document_print(report, title):
+    if len(report['rows']) != report['count'] or len(report['groups']) != report['group_count']:
+        raise ValueError('รายละเอียดสำหรับพิมพ์ยังไม่ครบ กรุณากรองให้แคบลงหรือเตรียมพิมพ์ทุกหน้า')
+    esc = lambda v: html.escape(str(v))
+    def table(rows):
+        if not rows:
+            return '<p>ไม่พบรายการ</p>'
+        return '<table><thead><tr>' + ''.join('<th>'+esc(k)+'</th>' for k in rows[0]) + '</tr></thead><tbody>' + ''.join(
+            '<tr>'+''.join('<td>'+esc(v)+'</td>' for v in r.values())+'</tr>' for r in rows) + '</tbody></table>'
+    filters = report['filters']
+    filter_text = 'แผน: '+(', '.join(filters.get('plans', [])) or 'ทุกแผน')+' | เอกสาร: '+(filters.get('doc_type') or 'PR และ PO')+' | ประเภท: '+purchase_cost_type_label(filters.get('category') or 'ทุกประเภท')+' | สถานะ: '+{'active':'ใช้งาน','pending':'PO มียอดคงเหลือ','actual':'PO มีรับ/ใช้จริง','cancelled':'ยกเลิก'}.get(filters.get('quick'),'ใช้งาน')+' | ค้นหา: '+(filters.get('keyword') or 'ไม่ระบุ')
+    summary = purchase_document_group_rows(report)
+    totals = {'แผนงาน': 'รวม', 'ประเภทต้นทุน': '', **{label: purchase_report_money(report['totals'][key]) for key, label in zip(PURCHASE_DOCUMENT_MONEY, PURCHASE_DOCUMENT_LABELS)}}
+    return '<!doctype html><html lang="th"><meta charset="utf-8"><title>'+esc(title)+'</title><style>@page{size:A4 landscape;margin:10mm}body{font-family:Tahoma,sans-serif;font-size:10px}table{border-collapse:collapse;width:100%;margin-bottom:15px}th,td{border:1px solid #777;padding:5px;vertical-align:top;overflow-wrap:anywhere}th{background:#dae4ed}thead{display:table-header-group}tr{break-inside:avoid}h1{font-size:18px}</style><body><h1>'+esc(title)+'</h1><p>ตัวกรอง: '+esc(filter_text)+'</p><p>จัดทำเมื่อ '+esc(get_bangkok_str())+'</p><p>PR = ยอดขอซื้อ; PO = ยอดสั่งซื้อ แสดงแยก ไม่บวกเข้าด้วยกัน | รับ/ใช้จริงไม่ใช่ยอดชำระเงิน | ยกเลิกไม่นับรวมยอด</p>'+table(summary+[totals])+table(purchase_document_display_rows(report['rows']))+'</body></html>'
+
+
+def render_purchase_document_print(report, title):
+    encoded = base64.b64encode(build_purchase_document_print(report, title).encode()).decode('ascii')
+    components.html('''<button style="background:#b91c1c;color:white;padding:10px 16px;border:0;border-radius:6px;cursor:pointer" onclick="const w=window.open('','_blank');if(!w){alert('กรุณาอนุญาต Pop-up');return;}w.document.write(new TextDecoder().decode(Uint8Array.from(atob(''' + "'"+encoded+"'" + '''),c=>c.charCodeAt(0))));w.document.close();w.focus();setTimeout(()=>w.print(),500);">พิมพ์ / บันทึก PDF</button>''', height=55)
+
+
+def purchase_document_storage(method, path, data=None, mime=None):
+    purchase_document_guard()
+    from urllib.parse import quote
+    headers = {k: v for k, v in flow_api_headers(write=True).items() if k not in ('Content-Type', 'Prefer')}
+    if mime:
+        headers['Content-Type'] = mime
+        headers['x-upsert'] = 'false'
+    endpoint = '/storage/v1/object/' + ('authenticated/' if method == 'GET' else '')
+    return requests.request(method, st.secrets['SUPABASE_URL'].rstrip('/') + endpoint + 'tpc-purchase-documents/' + quote(path, safe='/'),
+                            headers=headers, data=data, timeout=25)
+
+
+def render_purchase_document_files(detail):
+    d = detail['document']
+    for f in detail['files']:
+        st.write(f['filename'])
+        if st.button('เตรียมดาวน์โหลดไฟล์', key='purchase_doc_download_'+f['id']):
+            try:
+                response = purchase_document_storage('GET', f['object_path'])
+                if response.status_code != 200 or hashlib.sha256(response.content).hexdigest() != f['sha256']:
+                    raise ValueError('อ่านไฟล์ไม่สำเร็จหรือข้อมูลไฟล์ไม่ตรงกับที่บันทึก')
+                st.download_button('ดาวน์โหลด '+f['filename'], data=response.content, file_name=f['filename'], mime=f['mime_type'], key='purchase_doc_download_data_'+f['id'])
+            except (ValueError, requests.RequestException) as exc:
+                st.error(str(exc))
+    if d['status'] != 'active':
+        return
+    upload = st.session_state.get('_tpc_purchase_doc_upload')
+    upload_error = st.session_state.pop('_tpc_purchase_doc_upload_error', None)
+    if upload_error:
+        st.warning(upload_error)
+    if upload and upload['id'] != d['id']:
+        st.info('มีไฟล์รอตรวจผลอยู่กับเอกสารอื่น กรุณากลับไปเปิดเอกสารเดิมก่อน')
+        return
+    file = st.file_uploader('แนบรายการต้นฉบับ Excel/PDF (ไม่เกิน 10 MB/ไฟล์, 5 ไฟล์/เอกสาร)', type=['pdf', 'xlsx', 'xls'], key='purchase_doc_file_'+d['id'])
+    if st.button('อัปโหลด/ตรวจผลไฟล์เดิม' if upload else 'บันทึกไฟล์แนบ', key='purchase_doc_upload_'+d['id'], disabled=not file and not upload):
+        try:
+            if not upload:
+                name = file.name.replace('\\', '/').split('/')[-1]
+                contents = file.getvalue()
+                extension = name.rsplit('.', 1)[-1].lower()
+                mime = {'pdf':'application/pdf', 'xls':'application/vnd.ms-excel', 'xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}.get(extension)
+                if not mime or not 0 < len(contents) <= 10485760 or len(name) > 250:
+                    raise ValueError('ชนิด/ขนาด/ชื่อไฟล์ไม่ถูกต้อง')
+                if len(detail['files']) >= 5:
+                    raise ValueError('แนบได้ไม่เกิน 5 ไฟล์ต่อเอกสาร')
+                digest = hashlib.sha256(contents).hexdigest()
+                if any(f['sha256'] == digest for f in detail['files']):
+                    raise ValueError('ไฟล์เนื้อหาเดียวกันแนบไว้แล้ว')
+                upload = {'request_key': str(uuid.uuid4()), 'id': d['id'], 'expected_version': d['version'],
+                    'object_path': d['id']+'/'+str(uuid.uuid4())+'.'+extension, 'filename': name, 'mime_type': mime,
+                    'size_bytes': len(contents), 'sha256': digest, 'actor': safe_str(st.session_state.get('username'), 'purchase_manager')[:100], 'contents': contents}
+                st.session_state['_tpc_purchase_doc_upload'] = upload
+            # A retry reads the SAME object before attempting an upload; never upsert or use a new path on timeout.
+            response = purchase_document_storage('GET', upload['object_path'])
+            if response.status_code == 404:
+                response = purchase_document_storage('POST', upload['object_path'], upload['contents'], upload['mime_type'])
+                if response.status_code not in (200, 201):
+                    raise ValueError('ยังยืนยันการอัปโหลดไม่ได้ กดตรวจผลไฟล์เดิมอีกครั้ง')
+                response = purchase_document_storage('GET', upload['object_path'])
+            if response.status_code != 200 or hashlib.sha256(response.content).hexdigest() != upload['sha256']:
+                raise ValueError('ยังตรวจเนื้อหาไฟล์ที่อัปโหลดไม่ได้ กดตรวจผลไฟล์เดิมอีกครั้ง')
+            upload['expected_version'] = d['version']
+            payload = {k: v for k, v in upload.items() if k != 'contents'}
+            if submit_purchase_document('attach', payload):
+                st.rerun()
+        except TPCPurchaseDocumentRejected as exc:
+            st.error(str(exc))
+        except (ValueError, requests.RequestException) as exc:
+            message = str(exc) or 'ยังยืนยันผลไฟล์ไม่ได้ กรุณากดตรวจผลไฟล์เดิม'
+            if st.session_state.get('_tpc_purchase_doc_upload'):
+                st.session_state['_tpc_purchase_doc_upload_error'] = message
+                st.rerun()
+            st.warning(message)
+
+
+def render_purchase_document_detail(document_id):
+    try:
+        detail = purchase_document_command('detail', {'id': document_id})
+    except (ValueError, requests.RequestException) as exc:
+        st.error(str(exc))
+        return
+    d, allocations = detail['document'], detail['allocations']
+    st.markdown('#### '+d['doc_type']+' '+d['document_no'])
+    st.write('ก่อน VAT '+purchase_report_money(d['base_cents'])+' | VAT '+purchase_report_money(d['vat_cents'])+' | รวม VAT '+purchase_report_money(d['base_cents']+d['vat_cents'])+' บาท')
+    if d['doc_type'] == 'PR':
+        if detail['linked_po']:
+            st.write('PO ที่อ้างอิง PR นี้')
+            st.dataframe(pd.DataFrame([{'PO': p['document_no'], 'ก่อน VAT': purchase_report_money(p['base_cents']),
+                'VAT': purchase_report_money(p['vat_cents']), 'สถานะ': p['status']} for p in detail['linked_po']]), hide_index=True)
+            total = sum(p['base_cents']+p['vat_cents'] for p in detail['linked_po'] if p['status']=='active')
+            st.write('ยอด PO ที่เชื่อมรวม VAT: '+purchase_report_money(total)+' บาท | วงเงิน PR ที่ยังไม่เปิด PO: '+purchase_report_money(max(0, d['base_cents']+d['vat_cents']-total))+' บาท')
+            if total > d['base_cents']+d['vat_cents']:
+                st.info('ยอด PO ที่เชื่อมรวมมากกว่ายอด PR โปรดตรวจวงเงินขอซื้อ')
+        else:
+            st.info('ยังไม่มี PO อ้างอิง PR นี้')
+    if d['status'] == 'active' and d['doc_type'] == 'PO':
+        with st.expander('บันทึกยอดรับ/ใช้จริงของ PO'):
+            st.caption('กรอกยอดสะสมล่าสุดของแต่ละแผน ระบบแทนที่ยอดเดิม ไม่บวกซ้ำ และยังไม่ใช่ยอดชำระเงิน')
+            with st.form('purchase_doc_actual_'+d['id']+'_'+str(d['version'])):
+                values = []
+                for a in allocations:
+                    st.write(a['plan_code']+' | '+purchase_cost_type_label(a['item_type']))
+                    left, right = st.columns(2)
+                    base = left.text_input('รับ/ใช้จริงก่อน VAT (บาท)', value=purchase_report_money(a['actual_base_cents']), key='purchase_doc_actual_base_'+a['id']+'_'+str(d['version']))
+                    vat = right.text_input('VAT รับ/ใช้จริง (บาท)', value=purchase_report_money(a['actual_vat_cents']), key='purchase_doc_actual_vat_'+a['id']+'_'+str(d['version']))
+                    values.append((a['id'], base, vat))
+                confirmed = st.checkbox('ยืนยันยอดรับ/ใช้จริงสะสมล่าสุด')
+                save = st.form_submit_button('บันทึกยอดรับ/ใช้จริง')
+            if save:
+                try:
+                    if not confirmed:
+                        raise ValueError('กรุณาติ๊กยืนยันยอดก่อนบันทึก')
+                    rows = [{'id': aid, 'actual_base_cents': purchase_document_cents(base), 'actual_vat_cents': purchase_document_cents(vat)} for aid, base, vat in values]
+                    if submit_purchase_document('actual', {'request_key': str(uuid.uuid4()), 'id': d['id'], 'expected_version': d['version'],
+                            'allocations': rows, 'actor': safe_str(st.session_state.get('username'), 'purchase_manager')[:100]}):
+                        st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+    with st.expander('ไฟล์แนบรายการต้นฉบับ'):
+        render_purchase_document_files(detail)
+    if d['status'] == 'active':
+        with st.expander('ยกเลิกเอกสารที่บันทึกผิด (เก็บประวัติ)'):
+            st.caption('หากแก้เลขเอกสารหรือยอดสั่ง ให้ยกเลิกฉบับผิดแล้วบันทึกใหม่ เอกสารที่ยกเลิกไม่นับรวมรายงาน')
+            with st.form('purchase_doc_cancel_'+d['id']+'_'+str(d['version'])):
+                reason = st.text_input('เหตุผลยกเลิก *', max_chars=500)
+                confirmed = st.checkbox('ยืนยันยกเลิกเอกสารนี้ทั้งฉบับและทุกแผนที่แบ่งไว้')
+                cancelled = st.form_submit_button('ยกเลิกเอกสาร')
+            if cancelled:
+                if not reason.strip() or not confirmed:
+                    st.error('ระบุเหตุผลและติ๊กยืนยันก่อนยกเลิก')
+                elif submit_purchase_document('cancel', {'request_key': str(uuid.uuid4()), 'id': d['id'], 'expected_version': d['version'],
+                        'reason': reason.strip(), 'actor': safe_str(st.session_state.get('username'), 'purchase_manager')[:100]}):
+                    st.rerun()
+
+
+@st.fragment
+def render_purchase_document_report(category='', title='ภาพรวมเอกสาร PR/PO'):
+    if (not st.session_state.get('purchase_authenticated')
+            or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'):
+        return
+    if render_purchase_document_pending():
+        return
+    notice = st.session_state.pop('_tpc_purchase_doc_notice', None)
+    if notice:
+        st.success(notice)
+    st.markdown('### '+title)
+    st.caption('แสดง PR ขอซื้อ, PO สั่งซื้อ และยอดรับ/ใช้จริงแยกกัน ไม่บวก PR ซ้ำกับ PO | ค่าใช้จ่ายประจำเดือนอยู่ส่วนงานเดิม')
+    prefix = 'purchase_doc_report_'+(category or 'all')
+    left, middle, right = st.columns(3)
+    quick = left.selectbox('ตัวกรองด่วน', ['ใช้งาน', 'PO มียอดคงเหลือ', 'PO มีรับ/ใช้จริง', 'ยกเลิก'], key=prefix+'_quick')
+    kind = middle.selectbox('เอกสาร', ['ทั้งหมด', 'PR', 'PO'], key=prefix+'_kind')
+    keyword = right.text_input('ค้นหาเลขเอกสาร / แผน / ผู้ขาย', max_chars=250, key=prefix+'_keyword')
+    plans = st.session_state.get(prefix+'_plans', [])
+    filters = {'category': category, 'quick': {'ใช้งาน':'active', 'PO มียอดคงเหลือ':'pending', 'PO มีรับ/ใช้จริง':'actual', 'ยกเลิก':'cancelled'}[quick],
+        'doc_type': '' if kind == 'ทั้งหมด' else kind, 'keyword': keyword, 'plans': plans}
+    fingerprint = hashlib.sha256(json.dumps(filters, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if st.session_state.get(prefix+'_fingerprint') != fingerprint:
+        st.session_state[prefix+'_offset'] = 0
+        st.session_state.pop(prefix+'_print', None)
+        st.session_state[prefix+'_fingerprint'] = fingerprint
+    offset = st.session_state.get(prefix+'_offset', 0)
+    try:
+        report = purchase_document_command('report', {**filters, 'offset': offset, 'limit': 200})
+    except (ValueError, requests.RequestException) as exc:
+        st.error(str(exc))
+        return
+    st.multiselect('กรองแผนงาน (เลือกได้หลายแผน)', sorted(set(report['plans']) | set(plans)), accept_new_options=True, key=prefix+'_plans')
+    if report.get('plans_truncated'):
+        st.caption('มีแผนมากกว่า 2,000 แผน พิมพ์เลขแผนเพิ่มได้')
+    a, b, c = st.columns(3)
+    a.metric('PR ขอซื้อรวม VAT', purchase_report_money(report['totals']['pr_total'])+' บาท')
+    b.metric('PO สั่งซื้อรวม VAT', purchase_report_money(report['totals']['po_total'])+' บาท')
+    c.metric('รับ/ใช้จริงรวม VAT', purchase_report_money(report['totals']['actual_total'])+' บาท')
+    st.dataframe(pd.DataFrame(purchase_document_group_rows(report)), hide_index=True, use_container_width=True)
+    st.caption('ทุกยอดแยกก่อน VAT, VAT และรวม VAT ในตาราง | PO คงเหลือคิดรายแผน/ประเภท ไม่หักกลบกับยอดเกินของแถวอื่น')
+    if report['group_count'] > len(report['groups']):
+        st.info('มีสรุปเกิน 5,000 กลุ่ม โปรดกรองแผนให้แคบลง ยอดรวมยังนับครบ')
+    st.dataframe(pd.DataFrame(purchase_document_display_rows(report['rows'])), hide_index=True, use_container_width=True)
+    st.caption(f"แสดง {len(report['rows']):,} จาก {report['count']:,} แถว | หนึ่งแถวคือการแบ่งเอกสารหนึ่งแผน/ประเภท ยอดสรุปนับครบทุกหน้า")
+    left, right = st.columns(2)
+    if left.button('หน้าก่อน', disabled=offset==0, key=prefix+'_prev'):
+        st.session_state[prefix+'_offset'] = max(0, offset-200)
+        st.rerun()
+    if right.button('หน้าถัดไป', disabled=offset+200>=report['count'], key=prefix+'_next'):
+        st.session_state[prefix+'_offset'] = offset+200
+        st.rerun()
+    full = report if offset==0 and len(report['rows'])==report['count'] else st.session_state.get(prefix+'_print')
+    if full and (full.get('revision') != report['revision'] or full.get('count') != report['count']):
+        st.session_state.pop(prefix+'_print', None)
+        full = None
+    if full and len(full['groups'])==full['group_count']:
+        render_purchase_document_print(full, title)
+    elif report['count'] <= 5000 and report['group_count'] <= 5000:
+        if st.button('เตรียมพิมพ์ทุกหน้าตามตัวกรอง', key=prefix+'_prepare'):
+            try:
+                full = purchase_document_command('report', {**filters, 'offset': 0, 'limit': 5000})
+                build_purchase_document_print(full, title)
+                st.session_state[prefix+'_print'] = full
+                st.rerun()
+            except (ValueError, requests.RequestException) as exc:
+                st.error(str(exc))
+    else:
+        st.info('กรุณากรองให้เหลือไม่เกิน 5,000 แถวก่อนพิมพ์')
+    docs = {r['document_id']: r for r in report['rows']}
+    selected = st.session_state.get('_tpc_purchase_doc_selected')
+    if docs:
+        chosen = st.selectbox('เปิดเอกสาร / รับใช้จริง / แนบไฟล์', list(docs),
+            index=list(docs).index(selected) if selected in docs else 0,
+            format_func=lambda k: docs[k]['doc_type']+' '+docs[k]['document_no']+' | '+docs[k]['document_date'], key=prefix+'_detail')
+        render_purchase_document_detail(chosen)
+
+
+def render_purchase_legacy_records(category=''):
+    st.info('ข้อมูลเดิมยังไม่จำแนก PR/PO และไม่ทราบฐาน VAT จึงไม่บวกรวมในรายงานเอกสารใหม่ ข้อมูลเดิมยังอยู่ในรายงานต้นทุนรวมเดิม')
+    costs, error = fetch_purchase_costs()
+    if error:
+        st.error(error)
+        return
+    if 'purchase_document_id' in costs:
+        costs = costs[costs['purchase_document_id'].isna()].copy()
+    if category and 'item_type' in costs:
+        costs = costs[costs['item_type'].eq(category)]
+    if costs.empty:
+        st.info('ไม่มีข้อมูลเดิม')
+        return
+    keyword = st.text_input('ค้นหาข้อมูลเดิม: เอกสาร / แผน / รายการ', key='purchase_legacy_keyword')
+    if keyword:
+        mask = pd.Series(False, index=costs.index)
+        for col in ('document_no', 'plan_code', 'item_name', 'supplier'):
+            if col in costs:
+                mask |= costs[col].fillna('').astype(str).str.contains(keyword, case=False, regex=False)
+        costs = costs[mask].copy()
+    displayed = costs.copy()
+    displayed['item_type'] = displayed['item_type'].map(purchase_cost_type_label)
+    st.dataframe(displayed, hide_index=True, use_container_width=True)
+    active = costs[~costs['status'].eq('ยกเลิก')]
+    if not active.empty:
+        with st.expander('ยกเลิกรายการเดิมที่บันทึกผิด'):
+            itemid = st.selectbox('รายการเดิม', active['id'].tolist(), format_func=lambda k: str(k)+' | '+str(active.loc[active['id'].eq(k), 'document_no'].iloc[0]), key='purchase_legacy_cancel_id')
+            reason = st.text_input('เหตุผลยกเลิกรายการเดิม', key='purchase_legacy_cancel_reason')
+            confirm = st.checkbox('ยืนยันยกเลิกรายการเดิมนี้', key='purchase_legacy_cancel_confirm')
+            if st.button('ยกเลิกรายการเดิม', key='purchase_legacy_cancel_submit'):
+                if reason.strip() and confirm:
+                    ok, error = cancel_purchase_cost(itemid, reason.strip())
+                    if ok:
+                        st.rerun()
+                    st.error(error)
+                else:
+                    st.error('กรุณาระบุเหตุผลและติ๊กยืนยัน')
+
+
+def render_purchase_document_workspace():
+    purchase_document_guard()
+    if render_purchase_document_pending():
+        return
+    section = st.radio('งานเอกสารจัดซื้อ', ['ภาพรวม / ค้นหา', 'บันทึก PR/PO', 'ข้อมูลเดิม (รายรายการ)'], horizontal=True, key='purchase_document_workspace')
+    if section == 'บันทึก PR/PO':
+        notice = st.session_state.pop('_tpc_purchase_doc_notice', None)
+        if notice:
+            st.success(notice)
+            st.caption('ไปที่ภาพรวม / ค้นหา เพื่อแนบรายการต้นฉบับกับเอกสารที่บันทึก')
+        render_purchase_document_entry()
+    elif section == 'ข้อมูลเดิม (รายรายการ)':
+        render_purchase_legacy_records()
+    else:
+        render_purchase_document_report()
+
+
 def render_purchase_cost_module():
     st.markdown("## 🛒 จัดซื้อและต้นทุนแผนงาน")
     st.caption("Purchasing & Project Cost Control — แยกข้อมูลต้นทุนออกจากคิว Production และ Step")
@@ -7686,151 +8222,14 @@ def render_purchase_cost_module():
         return
 
     if purchase_section in PURCHASE_REPORT_KINDS:
-        render_purchase_summary_report(PURCHASE_REPORT_KINDS[purchase_section])
+        kind = PURCHASE_REPORT_KINDS[purchase_section]
+        render_purchase_document_report({"parts": "Part มาตรฐาน", "materials": "วัตถุดิบ", "external": "งานจ้าง Maker"}[kind], PURCHASE_REPORT_TITLES[kind])
+        if st.checkbox("ดูข้อมูลเดิม (ยังไม่จำแนก PR/PO)", key="purchase_report_legacy_"+kind):
+            render_purchase_legacy_records({"parts": "Part มาตรฐาน", "materials": "วัตถุดิบ", "external": "งานจ้าง Maker"}[kind])
         return
 
-    costs, fetch_error = fetch_purchase_costs()
-    if fetch_error:
-        st.error("ยังเปิดข้อมูลต้นทุนไม่ได้ กรุณารันไฟล์ Supabase_purchase_cost_module_migration.sql ก่อนใช้งานครั้งแรก")
-        with st.expander("รายละเอียดจากฐานข้อมูล"):
-            st.code(fetch_error)
-        return
+    render_purchase_document_workspace()
 
-    active_costs = costs[~costs.get("status", pd.Series(index=costs.index, dtype=str)).astype(str).eq("ยกเลิก")].copy() if not costs.empty else costs.copy()
-    overview_tab, entry_tab, list_tab = st.tabs([
-        "📊 ภาพรวมต้นทุนแต่ละแผน", "➕ บันทึกรายการจัดซื้อ/งานจ้าง", "📋 รายการและการยกเลิก"
-    ])
-
-    with overview_tab:
-        if active_costs.empty:
-            st.info("ยังไม่มีข้อมูลต้นทุน")
-        else:
-            plan_summary = active_costs.groupby("plan_code", dropna=False).agg(
-                จำนวนรายการ=("id", "count"),
-                ยอดผูกพัน=("ยอดผูกพัน", "sum"),
-                ต้นทุนจริง=("ต้นทุนจริง", "sum")
-            ).reset_index().rename(columns={"plan_code": "แผนงาน"})
-            plan_summary["คงเหลือผูกพัน"] = (plan_summary["ยอดผูกพัน"] - plan_summary["ต้นทุนจริง"]).clip(lower=0)
-            total_committed = plan_summary["ยอดผูกพัน"].sum()
-            total_actual = plan_summary["ต้นทุนจริง"].sum()
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("แผนงานที่มีต้นทุน", f"{plan_summary['แผนงาน'].nunique():,} แผน")
-            c2.metric("ยอดผูกพัน (PO)", f"{total_committed:,.2f} บาท")
-            c3.metric("ต้นทุนรับ/ใช้จริง", f"{total_actual:,.2f} บาท")
-            c4.metric("คงเหลือผูกพัน", f"{max(0, total_committed-total_actual):,.2f} บาท")
-            st.dataframe(
-                plan_summary.sort_values("ต้นทุนจริง", ascending=False), hide_index=True,
-                use_container_width=True,
-                column_config={
-                    "ยอดผูกพัน": st.column_config.NumberColumn(format="%.2f บาท"),
-                    "ต้นทุนจริง": st.column_config.NumberColumn(format="%.2f บาท"),
-                    "คงเหลือผูกพัน": st.column_config.NumberColumn(format="%.2f บาท")
-                }
-            )
-            selected_cost_plan = st.selectbox(
-                "ดูรายละเอียดแผนงาน", sorted(active_costs["plan_code"].dropna().astype(str).unique()),
-                key="purchase_overview_plan"
-            )
-            plan_detail = active_costs[active_costs["plan_code"].astype(str) == selected_cost_plan].copy()
-            category_summary = plan_detail.groupby("item_type").agg(
-                จำนวนรายการ=("id", "count"), ยอดผูกพัน=("ยอดผูกพัน", "sum"), ต้นทุนจริง=("ต้นทุนจริง", "sum")
-            ).reset_index().rename(columns={"item_type": "ประเภทต้นทุน"})
-            st.markdown(f"#### รายละเอียดต้นทุนแผน {selected_cost_plan}")
-            st.dataframe(category_summary, hide_index=True, use_container_width=True)
-
-    with entry_tab:
-        jobs = fetch_jobs_from_supabase()
-        plan_codes = sorted(jobs.get("แผนงาน", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
-        if not plan_codes:
-            plan_codes = ["กรอกรหัสแผนงานเอง"]
-        with st.form("purchase_cost_entry_form", clear_on_submit=True):
-            a1, a2, a3 = st.columns([1.2, 1, 1.4])
-            document_no = a1.text_input("เลขที่ PR/PO/เอกสาร *")
-            item_type = a2.selectbox("ประเภทต้นทุน *", ["วัตถุดิบ", "Part มาตรฐาน", "งานจ้าง Maker", "Tool/วัสดุสิ้นเปลือง", "ค่าใช้จ่ายอื่น"])
-            supplier = a3.text_input("ผู้ขาย/ผู้รับจ้าง")
-            b1, b2 = st.columns([1, 2])
-            selected_plan = b1.selectbox("แผนงาน *", plan_codes)
-            drawing_name = b2.text_input("Drawing", placeholder="เว้นว่างได้ หากใช้ร่วมทั้งแผน")
-            item_name = st.text_input("รายการวัสดุ / Part / รายละเอียดงานจ้าง *")
-            q1, q2, q3, q4 = st.columns(4)
-            qty = q1.number_input("จำนวนสั่งซื้อ", min_value=0.0, step=1.0)
-            unit = q2.text_input("หน่วย", value="ชิ้น")
-            unit_price = q3.number_input("ราคาต่อหน่วย", min_value=0.0, step=1.0, format="%.2f")
-            po_status = q4.selectbox("สถานะ", ["ขอซื้อ", "เปิด PO", "รับบางส่วน", "รับครบ", "รอใบแจ้งหนี้"])
-            r1, r2 = st.columns(2)
-            actual_qty = r1.number_input("จำนวนรับ/ใช้จริง", min_value=0.0, step=1.0)
-            actual_unit_price = r2.number_input("ราคาจริงต่อหน่วย", min_value=0.0, step=1.0, format="%.2f")
-            note = st.text_area("หมายเหตุ")
-            st.caption(f"ยอดผูกพัน: {qty * unit_price:,.2f} บาท | ต้นทุนจริง: {actual_qty * actual_unit_price:,.2f} บาท")
-            submitted = st.form_submit_button("💾 บันทึกรายการต้นทุน", type="primary", use_container_width=True)
-        if submitted:
-            if not safe_str(document_no) or not safe_str(item_name) or not safe_str(selected_plan):
-                st.error("กรุณากรอกเลขที่เอกสาร แผนงาน และชื่อรายการให้ครบ")
-            else:
-                payload = {
-                    "document_no": safe_str(document_no), "item_type": safe_str(item_type),
-                    "item_name": safe_str(item_name), "supplier": safe_str(supplier) or None,
-                    "plan_code": safe_str(selected_plan), "drawing_name": safe_str(drawing_name) or None,
-                    "qty": qty, "unit": safe_str(unit), "unit_price": unit_price,
-                    "actual_qty": actual_qty, "actual_unit_price": actual_unit_price,
-                    "status": safe_str(po_status), "note": safe_str(note) or None,
-                    "created_by": "purchase_manager", "updated_at": get_bangkok_str()
-                }
-                ok, error = save_purchase_cost(payload)
-                if ok:
-                    st.success("บันทึกรายการต้นทุนแล้ว")
-                    st.rerun()
-                else:
-                    st.error(f"บันทึกไม่สำเร็จ: {error}")
-
-    with list_tab:
-        if costs.empty:
-            st.info("ยังไม่มีรายการ")
-        else:
-            show_costs = costs.copy()
-            display_cols = [
-                "id", "document_no", "plan_code", "drawing_name", "item_type", "item_name",
-                "supplier", "qty", "unit", "unit_price", "ยอดผูกพัน", "actual_qty",
-                "actual_unit_price", "ต้นทุนจริง", "status", "note", "updated_at"
-            ]
-            rename_cols = {
-                "id": "ID", "document_no": "เลขที่เอกสาร", "plan_code": "แผนงาน",
-                "drawing_name": "Drawing", "item_type": "ประเภท", "item_name": "รายการ",
-                "supplier": "ผู้ขาย/ผู้รับจ้าง", "qty": "จำนวนสั่ง", "unit": "หน่วย",
-                "unit_price": "ราคาสั่ง/หน่วย", "actual_qty": "จำนวนจริง",
-                "actual_unit_price": "ราคาจริง/หน่วย", "status": "สถานะ",
-                "note": "หมายเหตุ", "updated_at": "แก้ไขล่าสุด"
-            }
-            st.dataframe(
-                show_costs[[c for c in display_cols if c in show_costs.columns]].rename(columns=rename_cols),
-                hide_index=True, width=1900, height=min(650, max(300, len(show_costs) * 35 + 42)),
-                column_config={
-                    "Drawing": st.column_config.TextColumn(width=250),
-                    "รายการ": st.column_config.TextColumn(width=320),
-                    "ผู้ขาย/ผู้รับจ้าง": st.column_config.TextColumn(width=230)
-                }
-            )
-            cancellable = show_costs[~show_costs["status"].astype(str).eq("ยกเลิก")]
-            if not cancellable.empty:
-                with st.expander("🚫 ยกเลิกรายการ (เก็บประวัติ ไม่ลบถาวร)"):
-                    cancel_id = st.selectbox(
-                        "เลือกรายการ",
-                        cancellable["id"].tolist(),
-                        format_func=lambda value: f"ID {value} | {safe_str(cancellable.loc[cancellable['id'] == value, 'document_no'].iloc[0])} | {safe_str(cancellable.loc[cancellable['id'] == value, 'item_name'].iloc[0])}",
-                        key="purchase_cancel_id"
-                    )
-                    cancel_reason = st.text_input("เหตุผลที่ยกเลิก *", key="purchase_cancel_reason")
-                    confirm_cancel = st.checkbox("ยืนยันการยกเลิกรายการนี้", key="purchase_cancel_confirm")
-                    if st.button("🚫 ยกเลิกรายการ", disabled=not confirm_cancel, use_container_width=True):
-                        if not safe_str(cancel_reason):
-                            st.error("กรุณาระบุเหตุผลที่ยกเลิก")
-                        else:
-                            ok, error = cancel_purchase_cost(cancel_id, cancel_reason)
-                            if ok:
-                                st.success("ยกเลิกรายการและเก็บประวัติแล้ว")
-                                st.rerun()
-                            else:
-                                st.error(f"ยกเลิกไม่สำเร็จ: {error}")
 
 @st.fragment
 def render_total_project_cost_report(df_db, selected_month, selected_year, rate_map):
