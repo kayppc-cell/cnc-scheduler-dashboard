@@ -505,6 +505,8 @@ def calendar_timer_data():
 
 
 def calendar_request(method="GET", **kwargs):
+    if method.upper() != "GET" and not special_admin_settings_unlocked():
+        raise ValueError("ต้องปลดล็อกตั้งค่าด้วยรหัสผู้ดูแลพิเศษก่อนบันทึกกะ")
     read_key = st.secrets["SUPABASE_KEY"]
     key = (st.secrets.get("TPC_CALENDAR_WRITE_KEY") or st.secrets.get("SUPABASE_SERVICE_ROLE_KEY") or read_key) if method == "POST" else read_key
     headers = {"apikey": key, "Content-Type": "application/json", "Prefer": "return=representation"}
@@ -737,6 +739,9 @@ def move_work_order_with_timing(job_id, source_machine, target_machine, rendered
     if (not admin_dashboard_machine_transfer_allowed()
             and st.session_state.get("current_view") not in ("👷 โหมดหน้าเครื่อง", "🎓 โหมดฝึกหน้าเครื่อง")):
         return False, "ย้ายเครื่องได้จากโหมดหน้าเครื่อง หรือ Admin ในแดชบอร์ดเท่านั้น"
+    if (st.session_state.get("current_view") == "📊 แดชบอร์ดภาพรวมโรงงาน"
+            and not special_admin_settings_unlocked()):
+        return False, "ต้องปลดล็อกเมนูตั้งค่าด้วยรหัสผู้ดูแลพิเศษก่อนย้ายเครื่อง"
     if source_machine == target_machine or target_machine not in MACHINE_LIST:
         return False, "กรุณาเลือกเครื่องปลายทางที่ต่างจากเครื่องเดิม"
     try:
@@ -787,7 +792,7 @@ def move_work_order_with_timing(job_id, source_machine, target_machine, rendered
 
 
 def render_admin_machine_transfer(jobs):
-    if not admin_dashboard_machine_transfer_allowed():
+    if not admin_dashboard_machine_transfer_allowed() or not special_admin_settings_unlocked():
         return
     with st.expander("🔁 ย้ายงานไปเครื่องอื่น — Admin เท่านั้น", expanded=False):
         if not st.checkbox("เปิดเครื่องมือย้ายเครื่อง", key="admin_machine_transfer_open"):
@@ -1710,6 +1715,9 @@ def render_dashboard_tool_menu(is_admin):
             if widget.WhichOneof("value") not in editable_types:
                 continue
             state_key = widget.id.split("-", 2)[-1]
+            if (state_key == "special_admin_settings_password"
+                    or (state_key.startswith("project_master_delete_confirm_") and state_key.endswith("_password"))):
+                continue
             if state_key not in st.session_state or isinstance(st.session_state[state_key], dict):
                 continue
             try:
@@ -2197,6 +2205,9 @@ def authenticate_dashboard_login(attempt):
 def refresh_dashboard_login_session():
     """Revalidate existing dashboard sessions on each full run without database I/O."""
     role = st.session_state.get("user_role")
+    if (role != "admin" or st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน"
+            or st.session_state.get("tpc_dashboard_tool") != "settings"):
+        st.session_state.pop("_tpc_special_settings_grant", None)
     if role not in ("admin", "viewer"):
         st.session_state.pop("_tpc_dashboard_password_digest", None)
         return
@@ -2207,7 +2218,7 @@ def refresh_dashboard_login_session():
         st.session_state["user_role"] = None
         for key in ("_tpc_dashboard_password_digest", "operator_supervisor_grant",
                     "tpc_timing_editor_grant", "_tpc_calendar_grant", "_tpc_calendar_draft",
-                    "pwd_dashboard", "pwd_monthly_report"):
+                    "_tpc_special_settings_grant", "pwd_dashboard", "pwd_monthly_report"):
             st.session_state.pop(key, None)
         st.session_state["_tpc_dashboard_relogin"] = True
 
@@ -3000,6 +3011,8 @@ def prepare_restart_duration(job, new_start, minutes=None, planned_finish=None):
 
 def update_running_actual_start_with_chain(job_id: int, new_actual_start, reason: str, note: str = "", minutes=None, planned_finish=None) -> tuple[bool, str, int]:
     """เริ่มเวลารอบใหม่เฉพาะใบงานที่เลือก ใช้สูตรลูกโซ่เดิมสำหรับคิวรอเครื่องเดียวกัน"""
+    if not special_admin_settings_unlocked():
+        return False, "ต้องปลดล็อกเมนูตั้งค่าด้วยรหัสผู้ดูแลพิเศษก่อนแก้เวลา", 0
     try:
         job_id = safe_int(job_id)
         if job_id <= 0:
@@ -3579,7 +3592,102 @@ def upsert_plan_master(plan_code, customer_start, customer_due, note=""):
     except Exception as exc:
         return False, safe_str(exc, "ไม่สามารถเชื่อมต่อฐานข้อมูลได้")
 
-def delete_plan_master(plan_code):
+def special_admin_password():
+    """One dedicated secret for special settings and plan deletion; never fall back."""
+    configured = dashboard_password_from_secrets("TPC_SUPER_ADMIN_PASSWORD")
+    if not configured:
+        return ""
+    for name in ("TPC_ADMIN_PASSWORD", "TPC_VIEWER_PASSWORD"):
+        if dashboard_password_matches(configured, dashboard_password_from_secrets(name)):
+            return ""
+    return configured
+
+
+def special_admin_password_matches(password_attempt):
+    return dashboard_password_matches(password_attempt, special_admin_password())
+
+
+def lock_special_admin_settings():
+    for key in ("_tpc_special_settings_grant", "tpc_timing_editor_grant", "_tpc_calendar_grant",
+                "_tpc_calendar_draft", "plan_number_correction_preview"):
+        st.session_state.pop(key, None)
+
+
+def special_admin_settings_unlocked():
+    configured = special_admin_password()
+    grant = st.session_state.get("_tpc_special_settings_grant")
+    if (st.session_state.get("user_role") != "admin"
+            or st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน"
+            or st.session_state.get("tpc_dashboard_tool") != "settings"
+            or not configured or not isinstance(grant, dict)):
+        lock_special_admin_settings()
+        return False
+    digest = hashlib.sha256(configured.encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(str(grant.get("digest", "")), digest):
+        lock_special_admin_settings()
+        return False
+    return True
+
+
+def unlock_special_admin_settings(password_attempt):
+    configured = special_admin_password()
+    if (st.session_state.get("user_role") != "admin"
+            or st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน"
+            or st.session_state.get("tpc_dashboard_tool") != "settings"
+            or not dashboard_password_matches(password_attempt, configured)):
+        lock_special_admin_settings()
+        return False
+    st.session_state["_tpc_special_settings_grant"] = {
+        "digest": hashlib.sha256(configured.encode("utf-8")).hexdigest(),
+    }
+    return True
+
+
+def render_special_admin_settings_gate():
+    if (st.session_state.get("user_role") != "admin"
+            or st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน"
+            or st.session_state.get("tpc_dashboard_tool") != "settings"):
+        lock_special_admin_settings()
+        return False
+    if not special_admin_password():
+        lock_special_admin_settings()
+        st.info("เมนูตั้งค่ายังล็อกอยู่ กรุณาตั้ง TPC_SUPER_ADMIN_PASSWORD ใน Secrets ให้ต่างจากรหัส Admin และ Viewer")
+        return False
+    if not special_admin_settings_unlocked():
+        unlock_panel = st.empty()
+        with unlock_panel.container():
+            with st.form("special_admin_settings_unlock", clear_on_submit=True):
+                attempt = st.text_input("🔐 รหัสผู้ดูแลพิเศษเพื่อเข้าตั้งค่า", type="password", key="special_admin_settings_password")
+                submitted = st.form_submit_button("🔓 เปิดตั้งค่าและเครื่องมือผู้ดูแล", type="primary", use_container_width=True)
+        if not submitted:
+            return False
+        if not unlock_special_admin_settings(attempt):
+            st.error("รหัสผู้ดูแลพิเศษไม่ถูกต้อง")
+            return False
+        unlock_panel.empty()
+    st.caption("ปลดล็อกด้วยรหัสผู้ดูแลพิเศษแล้ว เมื่อออกจากเมนูนี้จะล็อกกลับอัตโนมัติ")
+    if st.button("🔒 ล็อกเมนูตั้งค่าอีกครั้ง", key="special_admin_settings_lock", use_container_width=True):
+        lock_special_admin_settings()
+        st.rerun()
+        return False
+    return True
+
+
+def project_master_delete_password():
+    return special_admin_password()
+
+
+def project_master_delete_password_valid(password_attempt):
+    """Recheck special deletion authority at the write boundary, including fragments."""
+    if (st.session_state.get("user_role") != "admin"
+            or st.session_state.get("current_view") != "📊 แดชบอร์ดภาพรวมโรงงาน"):
+        return False
+    return special_admin_password_matches(password_attempt)
+
+
+def delete_plan_master(plan_code, password_attempt=None):
+    if not project_master_delete_password_valid(password_attempt):
+        return False
     try:
         base_url = st.secrets["SUPABASE_URL"].rstrip("/")
         endpoint = f"{base_url}/rest/v1/cnc_plan_master?plan_code=eq.{requests.utils.quote(safe_str(plan_code), safe='')}"
@@ -3748,12 +3856,7 @@ def build_project_active_chain(calc_df):
     return jobs
 
 def get_timing_editor_password():
-    """รหัสแยกจากการเข้าแดชบอร์ด; ไม่ตั้งค่าแปลว่าเครื่องมือยังล็อก"""
-    try:
-        value = st.secrets.get("TPC_TIMING_EDIT_PASSWORD", "")
-        return value if isinstance(value, str) and value.strip() else ""
-    except Exception:
-        return ""
+    return special_admin_password()
 
 
 def lock_timing_editors():
@@ -3761,59 +3864,18 @@ def lock_timing_editors():
 
 
 def timing_editors_are_unlocked():
-    """ตรวจสิทธิ์ฝั่งเซิร์ฟเวอร์ทุกครั้ง รวม fragment และก่อนบันทึก"""
-    password = get_timing_editor_password()
-    grant = st.session_state.get("tpc_timing_editor_grant")
-    if st.session_state.get("user_role") != "admin" or not password or not isinstance(grant, dict):
-        lock_timing_editors()
-        return False
-    digest = hashlib.sha256(password.encode("utf-8")).hexdigest()
-    valid = (
-        hmac.compare_digest(str(grant.get("password_digest", "")), digest)
-    )
-    if not valid:
-        lock_timing_editors()
-    return valid
+    return special_admin_settings_unlocked()
 
 
 def unlock_timing_editors(password_attempt):
-    configured = get_timing_editor_password()
-    if st.session_state.get("user_role") != "admin" or not configured or not isinstance(password_attempt, str):
-        lock_timing_editors()
-        return False
-    if not hmac.compare_digest(password_attempt.encode("utf-8"), configured.encode("utf-8")):
-        lock_timing_editors()
-        return False
-    st.session_state["tpc_timing_editor_grant"] = {
-        "password_digest": hashlib.sha256(configured.encode("utf-8")).hexdigest(),
-    }
-    return True
+    return unlock_special_admin_settings(password_attempt)
 
 
 def render_locked_timing_editors(jobs_df, render_waiting_editor):
-    if st.session_state.get("user_role") != "admin":
+    if not special_admin_settings_unlocked():
         lock_timing_editors()
         return
-    with st.expander("🔐 เครื่องมือแก้ไขเวลา — ต้องใช้รหัสผ่าน", expanded=False):
-        if not get_timing_editor_password():
-            lock_timing_editors()
-            st.info("เครื่องมือแก้ไขเวลายังล็อกอยู่ กรุณาตั้งรหัสสำหรับแก้เวลาใน Secrets ก่อนใช้งาน")
-            return
-        if not timing_editors_are_unlocked():
-            st.caption("กรอกรหัสเพื่อเปิดแก้เวลาเริ่มจริงและกำหนดเวลาเริ่มของคิวรอ")
-            with st.form("tpc_timing_editor_unlock_form", clear_on_submit=True):
-                password_attempt = st.text_input("รหัสสำหรับแก้ไขเวลา", type="password", key="tpc_timing_editor_password")
-                submitted = st.form_submit_button("🔓 เปิดเครื่องมือแก้ไขเวลา", use_container_width=True)
-            if not submitted:
-                return
-            if not unlock_timing_editors(password_attempt):
-                st.error("รหัสไม่ถูกต้อง")
-                return
-        st.caption("ปลดล็อกแล้ว ไม่จำกัดเวลา กดล็อกอีกครั้งเมื่อใช้งานเสร็จ")
-        if st.button("🔒 ล็อกเครื่องมืออีกครั้ง", key="tpc_timing_editor_lock", use_container_width=True):
-            lock_timing_editors()
-            st.rerun()
-            return
+    with st.expander("🔐 เครื่องมือแก้ไขเวลา — ผู้ดูแลพิเศษ", expanded=False):
         render_admin_actual_start_editor(jobs_df)
         st.divider()
         render_waiting_editor()
@@ -6495,7 +6557,7 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
 
     if is_admin and not read_only:
         st.markdown("#### 📋 ตารางแผนงาน Production")
-        st.caption("ติ๊กช่องเลือกลบได้หลายรายการ แล้วกดปุ่มลบด้านล่าง — ระบบจะลบเฉพาะกรอบเวลา Production")
+        st.caption("เลือกแผนที่ต้องการลบ แล้วกรอกรหัสผู้ดูแลพิเศษเพื่อยืนยันแต่ละครั้ง ระบบจะลบเฉพาะกรอบเวลา Production")
         if "project_master_delete_seed" not in st.session_state:
             st.session_state.project_master_delete_seed = []
         if "project_master_delete_editor_version" not in st.session_state:
@@ -6543,30 +6605,41 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
                 st.session_state.project_master_delete_editor_version += 1
                 st.rerun()
         with delete_selected_col:
-            if st.button(
-                f"🗑️ ลบแผนที่เลือก ({len(selected_delete_codes)} รายการ)",
-                key="project_master_delete_selected",
-                type="primary",
-                disabled=(len(selected_delete_codes) == 0),
-                use_container_width=True
-            ):
-                deleted_codes, failed_codes = [], []
-                for plan_code in selected_delete_codes:
-                    if delete_plan_master(plan_code):
-                        deleted_codes.append(plan_code)
-                    else:
-                        failed_codes.append(plan_code)
-                st.session_state.project_master_delete_seed = []
-                st.session_state.project_master_delete_editor_version += 1
-                st.cache_data.clear()
-                if deleted_codes:
-                    st.session_state.project_master_delete_feedback = {
-                        "deleted": deleted_codes,
-                        "failed": failed_codes
-                    }
-                    st.rerun()
-                elif failed_codes:
-                    st.error(f"ลบไม่สำเร็จ: {', '.join(failed_codes)} กรุณาตรวจสิทธิ์ DELETE ของตาราง cnc_plan_master")
+            delete_password_ready = bool(project_master_delete_password())
+            if not delete_password_ready:
+                st.info("การลบยังล็อกอยู่ กรุณาตั้ง TPC_SUPER_ADMIN_PASSWORD ใน Secrets ให้ต่างจากรหัส Admin และ Viewer")
+            # Bind this masked input to the selected plans; changing selection needs a new entry.
+            delete_selection_token = hashlib.sha256(json.dumps(sorted(selected_delete_codes), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+            delete_form_key = f"project_master_delete_confirm_{st.session_state.project_master_delete_editor_version}_{delete_selection_token}"
+            with st.form(delete_form_key, clear_on_submit=True):
+                delete_password_attempt = st.text_input("🔐 รหัสผู้ดูแลพิเศษเพื่อยืนยันลบแผน", type="password", key=f"{delete_form_key}_password", disabled=not delete_password_ready)
+                delete_submitted = st.form_submit_button(
+                    f"🗑️ ลบแผนที่เลือก ({len(selected_delete_codes)} รายการ)",
+                    type="primary",
+                    disabled=(len(selected_delete_codes) == 0 or not delete_password_ready),
+                    use_container_width=True
+                )
+            if delete_submitted:
+                if not project_master_delete_password_valid(delete_password_attempt):
+                    st.error("รหัสผู้ดูแลพิเศษไม่ถูกต้องหรือยังไม่ตั้งค่า ยังไม่ได้ลบแผน")
+                else:
+                    deleted_codes, failed_codes = [], []
+                    for plan_code in selected_delete_codes:
+                        if delete_plan_master(plan_code, delete_password_attempt):
+                            deleted_codes.append(plan_code)
+                        else:
+                            failed_codes.append(plan_code)
+                    st.session_state.project_master_delete_seed = []
+                    st.session_state.project_master_delete_editor_version += 1
+                    st.cache_data.clear()
+                    if deleted_codes:
+                        st.session_state.project_master_delete_feedback = {
+                            "deleted": deleted_codes,
+                            "failed": failed_codes
+                        }
+                        st.rerun()
+                    elif failed_codes:
+                        st.error(f"ลบไม่สำเร็จ: {', '.join(failed_codes)} กรุณาตรวจรหัสผู้ดูแลพิเศษและสิทธิ์ DELETE ของตาราง cnc_plan_master")
     else:
         # หน้าคอม/ทีวีแสดงตารางเต็ม ส่วนมือถือแสดงสรุปคอลัมน์สำคัญ
         # และเปิดดูรายละเอียดของแต่ละแผนได้โดยไม่ต้องเลื่อนตารางแนวนอน
@@ -10942,6 +11015,7 @@ def on_main_navigation_change():
     if selected not in nav_options:
         return
     if selected != st.session_state.current_view:
+        lock_special_admin_settings()
         st.session_state.current_view = selected
         if selected in ("👤 โหมดผู้ปฏิบัติงาน", "🎓 โหมดฝึกผู้ปฏิบัติงาน"):
             reset_operator_name_selection(training=selected == "🎓 โหมดฝึกผู้ปฏิบัติงาน")
@@ -11591,11 +11665,7 @@ if tv_rotation_mode:
     advance_tv_rotation()
 
 def work_calendar_password():
-    try:
-        value = st.secrets.get("TPC_CALENDAR_EDIT_PASSWORD", "")
-        return value if isinstance(value, str) and value.strip() else ""
-    except Exception:
-        return ""
+    return special_admin_password()
 
 
 def lock_work_calendar():
@@ -11604,13 +11674,7 @@ def lock_work_calendar():
 
 
 def work_calendar_is_unlocked():
-    password = work_calendar_password()
-    grant = st.session_state.get("_tpc_calendar_grant")
-    if (st.session_state.get("user_role") == "admin" and password and grant
-            and hmac.compare_digest(grant[1], hashlib.sha256(password.encode()).digest())):
-        return True
-    lock_work_calendar()
-    return False
+    return special_admin_settings_unlocked()
 
 
 FLOW_STATUS_LABELS = {
@@ -13179,6 +13243,8 @@ def render_shop_finish_undo_controls(prefix):
 def render_flow_installation_downloads(prefix):
     if st.session_state.get("user_role") != "admin":
         return
+    if prefix == "dashboard_settings" and not special_admin_settings_unlocked():
+        return
     if not st.checkbox("แสดงไฟล์ติดตั้ง / อัปเดตระบบ (สำหรับผู้ดูแล)", key=f"{prefix}_show_installation", value=False):
         return
     st.caption("ใช้เฉพาะเมื่อติดตั้งครั้งแรก หรืออัปเดตตามคำแนะนำ ไม่ต้องรันซ้ำในการใช้งานประจำวัน การดาวน์โหลดไม่เปลี่ยนข้อมูลหรือคิวงาน")
@@ -13560,6 +13626,8 @@ def save_drawing_renames(renames):
 
 def plan_number_correction_command(action, data=None):
     """Only explicit tool actions use this service RPC; never fall back to partial REST edits."""
+    if not special_admin_settings_unlocked():
+        raise ValueError("ต้องปลดล็อกเมนูตั้งค่าด้วยรหัสผู้ดูแลพิเศษก่อนแก้เลขแผน")
     response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/rpc/tpc_plan_number_correction",
         headers=flow_api_headers(write=True), json={"p_action":action,"p_data":data or {}}, timeout=20)
     result = response.json()
@@ -13572,7 +13640,7 @@ def plan_number_correction_command(action, data=None):
 
 
 def render_plan_number_correction():
-    if st.session_state.get("user_role") != "admin":
+    if not special_admin_settings_unlocked():
         return
     with st.expander("✏️ แก้เลขแผนเฉพาะ Drawing ที่เลือก", expanded=False):
         st.caption("เลือก Drawing ได้หลายรายการ เปลี่ยนเลขแผนของงานผลิต เส้นทาง QC และต้นทุนที่ผูก Drawing ให้ตรงกัน • เก็บเลขเดิม ผู้แก้ไข และเหตุผลในประวัติ")
@@ -13665,7 +13733,7 @@ def render_plan_number_correction():
 
 
 def render_work_calendar_admin(jobs):
-    if st.session_state.get("user_role") != "admin":
+    if not special_admin_settings_unlocked():
         lock_work_calendar()
         return
     with st.expander("🗓️ ตั้งค่ากะโรงงานและดูผลกระทบต่อคิว"):
@@ -13685,26 +13753,7 @@ def render_work_calendar_admin(jobs):
         if existing:
             st.dataframe(pd.DataFrame([{"วันเริ่มใช้": f"{d:%d/%m/%Y}", "กะ": admin_labels[m]} for d, m in existing]),
                          hide_index=True)
-        if not work_calendar_is_unlocked():
-            password = work_calendar_password()
-            if not password:
-                st.info("เมนูแก้ไขกะถูกล็อก กรุณาตั้ง TPC_CALENDAR_EDIT_PASSWORD ใน Streamlit Secrets")
-                return
-            with st.form("tpc_calendar_unlock_form", clear_on_submit=True):
-                attempt = st.text_input("รหัสสำหรับแก้ไขกะโรงงาน", type="password")
-                unlock = st.form_submit_button("🔓 ปลดล็อกการตั้งค่ากะ")
-            if not unlock:
-                return
-            if not hmac.compare_digest(attempt.encode(), password.encode()):
-                st.error("รหัสไม่ถูกต้อง")
-                return
-            st.session_state["_tpc_calendar_grant"] = (
-                None, hashlib.sha256(password.encode()).digest(),
-            )
-        st.caption("ปลดล็อกแก้ไขกะแล้ว ไม่จำกัดเวลา กดล็อกเมื่อใช้งานเสร็จ")
-        if st.button("🔒 ล็อกการตั้งค่ากะ", key="tpc_calendar_lock"):
-            lock_work_calendar()
-            st.rerun()
+        st.caption("ตั้งค่ากะภายใต้สิทธิ์ผู้ดูแลพิเศษที่ปลดล็อกเมนูนี้แล้ว")
         with st.form("tpc_calendar_preview_form"):
             mode = st.selectbox("กะที่จะใช้", list(CALENDAR_LABELS),
                                 format_func=admin_labels.get)
@@ -13860,6 +13909,8 @@ def dashboard_table_has_unsaved_edits():
 
 def select_dashboard_tool(key, option):
     if not dashboard_table_has_unsaved_edits():
+        if st.session_state.get(key) != option:
+            lock_special_admin_settings()
         st.session_state[key] = option
 
 
@@ -15338,10 +15389,13 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
             if st.button("🚪 ออกจากระบบ", use_container_width=True):
                 lock_timing_editors()
                 lock_work_calendar()
+                lock_special_admin_settings()
                 st.session_state.user_role = None
                 st.rerun()
 
         dashboard_tool = render_dashboard_tool_menu(is_admin)
+        if is_admin and dashboard_tool == "settings" and not render_special_admin_settings_gate():
+            st.stop()
         df_db = fetch_jobs_from_supabase()
         _tpc_dashboard_run_data["jobs"] = df_db.copy(deep=True)
 
