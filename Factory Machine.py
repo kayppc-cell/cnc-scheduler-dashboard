@@ -7059,6 +7059,300 @@ def cancel_purchase_cost(item_id, reason):
         fetch_purchase_costs.clear()
     return ok, error
 
+MONTHLY_EXPENSE_CATEGORIES = (
+    "ค่าน้ำ", "ค่าไฟ", "ค่าโทรศัพท์/อินเทอร์เน็ต", "ค่ากระดาษ", "อุปกรณ์สำนักงาน",
+    "ของใช้แม่บ้าน/ทำความสะอาด", "ค่าใช้จ่ายอื่น ๆ",
+)
+MONTHLY_EXPENSE_MONTHS = ("มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+                          "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม")
+
+
+class TPCMonthlyExpenseRejected(ValueError):
+    """A request rejected before writing or by a rolled-back database transaction."""
+
+
+def monthly_expense_money(cents):
+    from decimal import Decimal
+    return f"{Decimal(int(cents)) / 100:,.2f}"
+
+
+def monthly_expense_cents(value):
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    try:
+        number = Decimal(str(value))
+        if not number.is_finite() or not 0 < number <= Decimal('999999999.99'):
+            raise ValueError("ยอดจ่ายต้องมากกว่า 0 และไม่เกิน 999,999,999.99 บาท")
+        cents = int((number * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+        if cents < 1:
+            raise ValueError("ยอดจ่ายต้องไม่น้อยกว่า 0.01 บาท")
+        return cents
+    except InvalidOperation as exc:
+        raise ValueError("กรุณากรอกยอดจ่ายเป็นตัวเลข") from exc
+
+
+def monthly_expense_command(action, payload):
+    # Apply on every call, including fragment reruns and server-side mutations.
+    if (not st.session_state.get("purchase_authenticated")
+            or st.session_state.get("current_view") != "🛒 จัดซื้อและต้นทุนแผนงาน"):
+        raise TPCMonthlyExpenseRejected("กรุณาเข้าสู่โหมดจัดซื้อก่อน")
+    if action not in ("report", "create", "cancel", "status"):
+        raise TPCMonthlyExpenseRejected("คำสั่งค่าใช้จ่ายไม่ถูกต้อง")
+    try:
+        headers = flow_api_headers(write=True)
+    except ValueError as exc:
+        raise TPCMonthlyExpenseRejected(str(exc)) from exc
+    response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/rpc/tpc_monthly_expense_command",
+                             headers=headers, json={"p_action": action, "p_data": payload}, timeout=25)
+    if response.status_code == 404:
+        raise TPCMonthlyExpenseRejected("กรุณารัน TPC_Monthly_Expenses_Setup.sql ก่อนใช้งานครั้งแรก")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise ValueError("ยังยืนยันผลจากฐานข้อมูลไม่ได้") from exc
+    if response.status_code in (400, 401, 403, 409, 422):
+        message = result.get("message", "ฐานข้อมูลปฏิเสธคำขอ") if isinstance(result, dict) else "ฐานข้อมูลปฏิเสธคำขอ"
+        raise TPCMonthlyExpenseRejected(message)
+    if (response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True
+            or safe_int(result.get("expense_version"), 0) != 1):
+        raise ValueError("ยังยืนยันผลค่าใช้จ่ายไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ")
+    return result
+
+
+def finish_monthly_expense_request(receipt):
+    if receipt.get("committed") is not True:
+        raise ValueError("ฐานข้อมูลยังไม่ยืนยันการบันทึก")
+    st.session_state.pop("_tpc_expense_pending", None)
+    st.session_state.pop("_tpc_expense_print", None)
+    st.session_state.pop("_tpc_expense_draft_key", None)
+    st.session_state["_tpc_expense_form_version"] = st.session_state.get("_tpc_expense_form_version", 0) + 1
+    entry = receipt["entry"]
+    verb = "บันทึก" if receipt["action"] == "create" else "ยกเลิก"
+    st.session_state["_tpc_expense_notice"] = f"{verb} {entry['description']} {monthly_expense_money(entry['amount_cents'])} บาทแล้ว"
+
+
+def submit_monthly_expense_request(action, payload):
+    # Persist the exact request before I/O. A timeout never creates a fresh request key.
+    st.session_state["_tpc_expense_pending"] = {"action": action, "payload": payload}
+    try:
+        receipt = monthly_expense_command(action, payload)
+        finish_monthly_expense_request(receipt)
+    except TPCMonthlyExpenseRejected as exc:
+        st.session_state.pop("_tpc_expense_pending", None)
+        st.error(str(exc))
+        return False
+    except (ValueError, requests.RequestException) as exc:
+        st.session_state["_tpc_expense_pending"]["error"] = str(exc)
+        # Immediately remove the editable form after an uncertain write.
+        st.rerun()
+        return False
+    return True
+
+
+def monthly_expense_display_rows(rows):
+    result = []
+    for item in rows:
+        result.append({"วันที่เอกสาร": date.fromisoformat(item["document_date"]).strftime("%d/%m/%Y"),
+            "หมวดค่าใช้จ่าย": item["category"], "รายการ": item["description"],
+            "ผู้ขาย/ผู้รับเงิน": item["payee"], "เลขที่เอกสาร": item["document_no"],
+            "ยอดจ่ายรวม VAT (บาท)": monthly_expense_money(item["amount_cents"]),
+            "สถานะ": "บันทึก" if item["status"] == "active" else "ยกเลิก",
+            "หมายเหตุ": item["note"], "เหตุผลยกเลิก": item.get("cancel_reason") or ""})
+    return result
+
+
+def build_monthly_expense_print_document(report, summary_only, printed_at):
+    if not summary_only:
+        if len(report["rows"]) != report["visible_count"] or report["offset"] != 0:
+            raise ValueError("รายการพิมพ์ยังไม่ครบ กรุณาเตรียมรายการทั้งหมดตามตัวกรองก่อน")
+        if sum(int(r["amount_cents"]) for r in report["rows"] if r["status"] == "active") != int(report["monthly"]["total_cents"]):
+            raise ValueError("ยอดรายละเอียดพิมพ์ไม่ตรงกับยอดรวม กรุณาโหลดข้อมูลใหม่")
+    esc = lambda v: html.escape(str(v))
+    month = MONTHLY_EXPENSE_MONTHS[report["month"] - 1]
+    categories = ", ".join(report["categories_filter"]) or "ทุกหมวด"
+    payee = report["payee_filter"] or "ทุกราย"
+    summary_rows = "".join(f"<tr><td>{esc(r['category'])}</td><td class='num'>{r['active_count']:,}</td><td class='num'>{monthly_expense_money(r['total_cents'])}</td></tr>" for r in report["categories"])
+    details = ""
+    if not summary_only:
+        columns = ["วันที่เอกสาร", "หมวดค่าใช้จ่าย", "รายการ", "ผู้ขาย/ผู้รับเงิน", "เลขที่เอกสาร", "ยอดจ่ายรวม VAT (บาท)", "สถานะ", "หมายเหตุ", "เหตุผลยกเลิก"]
+        body = []
+        for row in monthly_expense_display_rows(report["rows"]):
+            cells = "".join("<td" + (" class='num' align='right' nowrap" if c == "ยอดจ่ายรวม VAT (บาท)" else " class='nowrap' nowrap" if c in ("วันที่เอกสาร", "สถานะ") else "") + ">" + esc(row[c]) + "</td>" for c in columns)
+            body.append("<tr" + (" class='cancelled'" if row["สถานะ"] == "ยกเลิก" else "") + ">" + cells + "</tr>")
+        cols = "".join(f"<col style='width:{w}%' width='{w}%'>" for w in (10,12,17,13,10,13,7,10,8))
+        details = "<h2>รายละเอียดตามตัวกรอง</h2><table class='details' width='100%' border='1' cellspacing='0' cellpadding='5'><colgroup>" + cols + "</colgroup><thead><tr>" + "".join("<th>" + esc(c) + "</th>" for c in columns) + "</tr></thead><tbody>" + "".join(body) + "</tbody></table>"
+    return f"""<!doctype html><html lang="th"><head><meta charset="utf-8"><title>TPC ค่าใช้จ่าย {esc(month)} {report['year']}</title>
+    <style>@page{{size:A4 landscape;margin:12mm}}body{{font-family:'Angsana New',Tahoma,sans-serif;font-size:17px;color:#111}}
+    h1{{font-size:26px;margin:0 0 6px}}h2{{font-size:21px;margin:15px 0 6px}}p{{margin:4px 0}}table{{width:100%;border-collapse:collapse;margin-top:8px}}
+    th,td{{border:1px solid #7a8998;padding:5px 7px;text-align:left;vertical-align:top;overflow-wrap:anywhere}}
+    th{{background:#e1e9f2}}.num{{text-align:right;white-space:nowrap}}.nowrap{{white-space:nowrap}}.details{{table-layout:fixed}}thead{{display:table-header-group}}tr{{break-inside:avoid}}
+    .cancelled{{color:#666;background:#f3f3f3}}.total{{font-size:22px;font-weight:bold;margin-top:12px}}
+    </style></head><body><h1>สรุปค่าใช้จ่ายประจำเดือน {esc(month)} {report['year']}</h1>
+    <p>หมวด: {esc(categories)} | ผู้ขาย/ผู้รับเงิน: {esc(payee)}</p><p>ยอดจ่ายรวม VAT ตามบิล นับตามเดือนค่าใช้จ่ายที่เลือก</p>
+    <p>พิมพ์เมื่อ {esc(printed_at)} | รายการใช้งาน {report['monthly']['active_count']:,} รายการ | รายการยกเลิกไม่นับรวมยอด</p>
+    <table width="100%" border="1" cellspacing="0" cellpadding="5"><thead><tr><th>หมวดค่าใช้จ่าย</th><th>จำนวนรายการ</th><th>ยอดรวม VAT (บาท)</th></tr></thead><tbody>{summary_rows}</tbody></table>
+    <p class="total">รวมค่าใช้จ่ายตามตัวกรอง {monthly_expense_money(report['monthly']['total_cents'])} บาท</p>{details}</body></html>"""
+
+
+def render_monthly_expense_print_button(report, summary_only):
+    document = build_monthly_expense_print_document(report, summary_only, get_bangkok_now().strftime("%d/%m/%Y %H:%M:%S"))
+    encoded = base64.b64encode(document.encode("utf-8")).decode("ascii")
+    label = "พิมพ์สรุปตามตัวกรอง / บันทึก PDF" if summary_only else "พิมพ์สรุปพร้อมรายละเอียดตามตัวกรอง / บันทึก PDF"
+    components.html("""<button onclick="printMonthlyExpense()" style="background:#b91c1c;color:white;border:0;border-radius:7px;padding:10px 16px;cursor:pointer;font-family:Tahoma,sans-serif">""" + label + """</button>
+    <script>function printMonthlyExpense(){const w=window.open('','_blank');if(!w){alert('กรุณาอนุญาต Pop-up เพื่อพิมพ์');return;}
+    const doc=new TextDecoder('utf-8').decode(Uint8Array.from(atob('""" + encoded + """'),c=>c.charCodeAt(0)));
+    w.document.open();w.document.write(doc);w.document.close();w.focus();setTimeout(()=>w.print(),500);}</script>""", height=55)
+
+
+@st.fragment
+def render_monthly_expenses():
+    if (not st.session_state.get("purchase_authenticated")
+            or st.session_state.get("current_view") != "🛒 จัดซื้อและต้นทุนแผนงาน"):
+        return
+    st.markdown("### ค่าใช้จ่ายประจำเดือน")
+    st.caption("บันทึกยอดจ่ายรวม VAT ตามบิล ค่าใช้จ่ายส่วนกลางนี้ยังไม่กระจายเข้าต้นทุนแผนผลิต")
+    notice = st.session_state.pop("_tpc_expense_notice", None)
+    if notice:
+        st.success(notice)
+    now = get_bangkok_now().date()
+    f1, f2 = st.columns(2)
+    year = f1.number_input("ปี ค.ศ.", min_value=2000, max_value=2100, value=now.year, step=1, key="expense_year")
+    month = f2.selectbox("เดือนค่าใช้จ่าย", list(range(1, 13)), index=now.month-1,
+                        format_func=lambda n: MONTHLY_EXPENSE_MONTHS[n-1], key="expense_month")
+    f3, f4 = st.columns(2)
+    categories = f3.multiselect("กรองหมวดค่าใช้จ่าย (เว้นว่าง = ทุกหมวด)", MONTHLY_EXPENSE_CATEGORIES, key="expense_categories")
+    payee = f4.text_input("กรองผู้ขาย/ผู้รับเงิน", max_chars=200, key="expense_payee_filter").strip()
+    include_cancelled = st.checkbox("แสดงรายการยกเลิกด้วย (ไม่นับรวมยอด)", key="expense_include_cancelled")
+    filters = {"year": int(year), "month": month, "categories": categories, "payee": payee, "include_cancelled": include_cancelled}
+    filter_key = hashlib.sha256(json.dumps(filters, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if st.session_state.get("_tpc_expense_filter") != filter_key:
+        st.session_state["_tpc_expense_filter"] = filter_key
+        st.session_state["_tpc_expense_offset"] = 0
+        st.session_state.pop("_tpc_expense_print", None)
+    if st.button("อัปเดตข้อมูลค่าใช้จ่าย", key="expense_refresh"):
+        st.session_state.pop("_tpc_expense_print", None)
+    offset = st.session_state.get("_tpc_expense_offset", 0)
+    try:
+        report = monthly_expense_command("report", {**filters, "offset": offset, "limit": 200})
+    except (ValueError, requests.RequestException) as exc:
+        st.error(str(exc))
+        return
+    if offset and offset >= report["visible_count"]:
+        st.session_state["_tpc_expense_offset"] = max(0, ((report["visible_count"]-1)//200)*200)
+        st.rerun()
+    cached_print = st.session_state.get("_tpc_expense_print")
+    if cached_print and cached_print.get("revision") != report["revision"]:
+        st.session_state.pop("_tpc_expense_print", None)
+        cached_print = None
+    c1, c2, c3 = st.columns(3)
+    c1.metric("ยอดรวมเดือนนี้ตามตัวกรอง", monthly_expense_money(report["monthly"]["total_cents"]) + " บาท")
+    c2.metric("รายการที่นับรวม", f"{report['monthly']['active_count']:,} รายการ")
+    c3.metric("ยอดรวมทั้งปีตามตัวกรอง", monthly_expense_money(sum(int(r['total_cents']) for r in report['yearly'])) + " บาท")
+    if report["categories"]:
+        summary = [{"หมวดค่าใช้จ่าย": r["category"], "จำนวนรายการ": r["active_count"],
+                    "ยอดจ่ายรวม VAT (บาท)": monthly_expense_money(r["total_cents"])} for r in report["categories"]]
+        st.dataframe(pd.DataFrame(summary), hide_index=True, use_container_width=True)
+    else:
+        st.info("ไม่มีค่าใช้จ่ายที่นับรวมในเดือนและตัวกรองนี้")
+    with st.expander("สรุปค่าใช้จ่าย 12 เดือนของปีที่เลือก"):
+        yearly = [{"เดือน": MONTHLY_EXPENSE_MONTHS[r["month"]-1], "จำนวนรายการ": r["active_count"],
+                   "ยอดจ่ายรวม VAT (บาท)": monthly_expense_money(r["total_cents"])} for r in report["yearly"]]
+        st.dataframe(pd.DataFrame(yearly), hide_index=True, use_container_width=True)
+
+    pending = st.session_state.get("_tpc_expense_pending")
+    if pending:
+        st.warning("ยังยืนยันผลรายการก่อนหน้าไม่ได้ ตรวจผลหรือส่งคำขอเดิมซ้ำก่อนเพิ่มรายการใหม่")
+        if pending.get("error"):
+            st.caption(pending["error"])
+        if st.button("ตรวจผลรายการล่าสุด", key="expense_status"):
+            try:
+                receipt = monthly_expense_command("status", {"request_key": pending["payload"]["request_key"]})
+                if receipt.get("committed"):
+                    finish_monthly_expense_request(receipt)
+                    st.rerun()
+                else:
+                    st.info("ยังไม่พบผลสำเร็จ สามารถส่งคำขอเดิมซ้ำด้วยปุ่มด้านล่าง")
+            except (ValueError, requests.RequestException) as exc:
+                st.error(str(exc))
+        if st.button("ส่งคำขอเดิมซ้ำ (ป้องกันรายการซ้ำ)", key="expense_retry"):
+            if submit_monthly_expense_request(pending["action"], pending["payload"]):
+                st.rerun()
+    else:
+        with st.expander("เพิ่มรายการค่าใช้จ่าย", expanded=True):
+            version = st.session_state.get("_tpc_expense_form_version", 0)
+            if "_tpc_expense_draft_key" not in st.session_state:
+                st.session_state["_tpc_expense_draft_key"] = str(uuid.uuid4())
+            with st.form(f"monthly_expense_entry_{year}_{month}_{version}"):
+                st.caption(f"นับเป็นค่าใช้จ่ายเดือน {MONTHLY_EXPENSE_MONTHS[month-1]} {year} ตามที่เลือกด้านบน")
+                a, b = st.columns(2)
+                category = a.selectbox("หมวดค่าใช้จ่าย *", MONTHLY_EXPENSE_CATEGORIES)
+                document_date = b.date_input("วันที่ในบิล/เอกสาร *", value=now, min_value=date(2000,1,1), max_value=date(2100,12,31), format="DD/MM/YYYY")
+                description = st.text_input("รายละเอียดค่าใช้จ่าย *", max_chars=500)
+                a, b = st.columns(2)
+                vendor = a.text_input("ผู้ขาย/ผู้รับเงิน", max_chars=200)
+                document_no = b.text_input("เลขที่บิล/เอกสาร", max_chars=100)
+                amount = st.number_input("ยอดจ่ายรวม VAT ตามบิล (บาท) *", min_value=0.0, max_value=999999999.99, step=1.0, format="%.2f")
+                note = st.text_area("หมายเหตุ", max_chars=2000)
+                saved = st.form_submit_button("บันทึกค่าใช้จ่าย", type="primary", use_container_width=True)
+            if saved:
+                try:
+                    if not description.strip() or document_date is None:
+                        raise ValueError("กรุณาระบุรายละเอียดค่าใช้จ่ายและวันที่เอกสาร")
+                    payload = {"request_key": st.session_state["_tpc_expense_draft_key"], "expense_month": date(int(year),month,1).isoformat(),
+                        "document_date": document_date.isoformat(), "category": category, "description": description.strip(),
+                        "payee": vendor.strip(), "document_no": document_no.strip(), "amount_cents": monthly_expense_cents(amount),
+                        "note": note.strip(), "actor": safe_str(st.session_state.get("username"), "purchase_manager")[:100]}
+                    if submit_monthly_expense_request("create", payload):
+                        st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+
+    st.markdown("#### รายการตามตัวกรอง")
+    if report["rows"]:
+        st.dataframe(pd.DataFrame(monthly_expense_display_rows(report["rows"])), hide_index=True, use_container_width=True)
+        st.caption(f"แสดง {offset+1:,}–{offset+len(report['rows']):,} จาก {report['visible_count']:,} รายการ ยอดสรุปด้านบนนับครบทุกหน้าตามตัวกรอง")
+        left, right = st.columns(2)
+        if left.button("หน้าก่อน", disabled=offset==0, key="expense_prev"):
+            st.session_state["_tpc_expense_offset"] = max(0,offset-200)
+            st.rerun()
+        if right.button("หน้าถัดไป", disabled=offset+200>=report["visible_count"], key="expense_next"):
+            st.session_state["_tpc_expense_offset"] = offset+200
+            st.rerun()
+    active_rows = {r["id"]:r for r in report["rows"] if r["status"] == "active"}
+    if active_rows and not st.session_state.get("_tpc_expense_pending"):
+        with st.expander("ยกเลิกรายการที่บันทึกผิด (เก็บประวัติ)"):
+            selected = st.selectbox("เลือกรายการในหน้าปัจจุบัน", list(active_rows), key="expense_cancel_id",
+                format_func=lambda value: active_rows[value]["description"] + " / " + active_rows[value]["payee"] + " / " + monthly_expense_money(active_rows[value]["amount_cents"]) + " บาท")
+            with st.form(f"monthly_expense_cancel_{selected}_{st.session_state.get('_tpc_expense_form_version',0)}"):
+                reason = st.text_input("เหตุผลที่ยกเลิก *", max_chars=500)
+                confirmed = st.checkbox("ยืนยันยกเลิกรายการนี้และไม่นับรวมยอด")
+                cancelled = st.form_submit_button("ยกเลิกรายการ")
+            if cancelled:
+                if not confirmed or not reason.strip():
+                    st.error("ระบุเหตุผลและติ๊กยืนยันก่อนยกเลิก")
+                elif submit_monthly_expense_request("cancel", {"request_key": str(uuid.uuid4()), "id": selected,
+                        "expected_version": active_rows[selected]["version"], "reason": reason.strip(),
+                        "actor": safe_str(st.session_state.get("username"), "purchase_manager")[:100]}):
+                    st.rerun()
+
+    st.markdown("#### พิมพ์ / บันทึก PDF")
+    st.caption("ใช้ปี เดือน หมวด และผู้ขายตามตัวกรองด้านบน ยอดพิมพ์ไม่รวมรายการยกเลิก")
+    render_monthly_expense_print_button(report, True)
+    full_report = report if offset == 0 and len(report["rows"]) == report["visible_count"] else cached_print
+    if full_report:
+        render_monthly_expense_print_button(full_report, False)
+    elif report["visible_count"] > 5000:
+        st.info("พิมพ์รายละเอียดได้ครั้งละไม่เกิน 5,000 รายการ กรุณากรองหมวดหรือผู้ขายให้แคบลง ยอดสรุปยังนับครบ")
+    elif st.button("เตรียมพิมพ์รายละเอียดทุกหน้าตามตัวกรอง", key="expense_prepare_print"):
+        try:
+            full = monthly_expense_command("report", {**filters, "offset": 0, "limit": 5000})
+            if full["visible_count"] != len(full["rows"]):
+                raise ValueError("จำนวนรายการเกินช่วงพิมพ์ กรุณากรองให้แคบลง")
+            st.session_state["_tpc_expense_print"] = full
+            st.rerun()
+        except (ValueError, requests.RequestException) as exc:
+            st.error(str(exc))
+
+
 def render_purchase_cost_module():
     st.markdown("## 🛒 จัดซื้อและต้นทุนแผนงาน")
     st.caption("Purchasing & Project Cost Control — แยกข้อมูลต้นทุนออกจากคิว Production และ Step")
@@ -7092,6 +7386,12 @@ def render_purchase_cost_module():
         if st.button("🚪 ออกจากโมดูล", use_container_width=True, key="purchase_logout"):
             st.session_state.purchase_authenticated = False
             st.rerun()
+
+    purchase_section = st.radio(
+        "เลือกส่วนงานจัดซื้อ", ["ต้นทุนแผนงาน", "ค่าใช้จ่ายประจำเดือน"], horizontal=True, key="purchase_section_v1")
+    if purchase_section == "ค่าใช้จ่ายประจำเดือน":
+        render_monthly_expenses()
+        return
 
     costs, fetch_error = fetch_purchase_costs()
     if fetch_error:
