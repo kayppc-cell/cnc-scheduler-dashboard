@@ -7815,7 +7815,20 @@ def render_purchase_document_pending():
     return True
 
 
+def render_purchase_document_attachment_placeholder(key, message):
+    with st.container(border=True):
+        st.markdown('#### 📎 ไฟล์แนบรายการต้นฉบับ')
+        st.info(message)
+        st.file_uploader('แนบรายการต้นฉบับ Excel/PDF (ไม่เกิน 10 MB/ไฟล์, 5 ไฟล์/เอกสาร)',
+            type=['pdf', 'xlsx', 'xls'], disabled=True, key=key+'_file')
+        st.button('บันทึกไฟล์แนบ', disabled=True, key=key+'_save')
+
+
+@st.fragment
 def render_purchase_document_entry():
+    if (not st.session_state.get('purchase_authenticated')
+            or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'):
+        return
     st.markdown('### บันทึกตามเอกสาร PR/PO')
     st.caption('ไม่ต้องคีย์รายการวัสดุทีละชิ้น แนบ Excel/PDF รายการต้นฉบับได้หลังบันทึกเอกสาร')
     st.session_state.pop('_tpc_purchase_doc_confirmation', None)
@@ -7836,30 +7849,40 @@ def render_purchase_document_entry():
         except (ValueError, requests.RequestException) as exc:
             st.error(str(exc))
             return
-    with st.form(f'purchase_document_entry_{version}'):
+    with st.container(border=True):
         a, b, c = st.columns(3)
-        number = a.text_input('เลขที่เอกสาร *', max_chars=100)
-        docdate = b.date_input('วันที่เอกสาร *', value=get_bangkok_now().date())
-        supplier = c.text_input('ผู้ขาย/ผู้รับจ้าง', max_chars=250)
-        left, right = st.columns(2)
-        base = left.text_input('ยอดก่อน VAT ทั้งเอกสาร (บาท) *', value='0.00')
-        vat = right.text_input('VAT ทั้งเอกสาร (บาท) *', value='0.00')
-        st.caption('กรอกยอด VAT ตามเอกสาร ถ้าไม่มี VAT ให้กรอก 0 | ถ้าใช้แผนเดียว กรอกเพียงแถวเดียว')
+        number = a.text_input('เลขที่เอกสาร *', max_chars=100, key=f'purchase_doc_number_{version}')
+        docdate = b.date_input('วันที่เอกสาร *', value=get_bangkok_now().date(), key=f'purchase_doc_date_{version}')
+        supplier = c.text_input('ผู้ขาย/ผู้รับจ้าง', max_chars=250, key=f'purchase_doc_supplier_{version}')
+        totals_box = st.container()
+        st.caption('กรอกยอดก่อน VAT และ VAT ในตารางนี้เพียงจุดเดียว ระบบรวมยอดทั้งเอกสารให้ด้านบน | แผนเดียวใช้ 1 แถว | ไม่มี VAT ให้กรอก 0')
         edited = st.data_editor(pd.DataFrame([{'แผนงาน': '', 'ประเภทต้นทุน': 'Material', 'ก่อน VAT (บาท)': '0.00', 'VAT (บาท)': '0.00'}]),
             num_rows='dynamic', hide_index=True, use_container_width=True, key=f'purchase_doc_alloc_{version}',
             column_config={'แผนงาน': st.column_config.TextColumn(required=True),
                 'ประเภทต้นทุน': st.column_config.SelectboxColumn(options=[purchase_cost_type_label(k) for k in PURCHASE_DOCUMENT_TYPES], required=True),
                 'ก่อน VAT (บาท)': st.column_config.TextColumn(required=True), 'VAT (บาท)': st.column_config.TextColumn(required=True)})
-        note = st.text_area('หมายเหตุ', max_chars=2000)
-        saved = st.form_submit_button('บันทึกเอกสาร', type='primary', use_container_width=True)
+        with totals_box:
+            st.markdown('**ยอดรวมทั้งเอกสาร (คำนวณอัตโนมัติ)**')
+            try:
+                total_base = sum(purchase_document_cents(r.get('ก่อน VAT (บาท)')) for r in edited.to_dict('records'))
+                total_vat = sum(purchase_document_cents(r.get('VAT (บาท)')) for r in edited.to_dict('records'))
+                left, middle, right = st.columns(3)
+                left.metric('ยอดก่อน VAT (บาท)', purchase_report_money(total_base))
+                middle.metric('VAT (บาท)', purchase_report_money(total_vat))
+                right.metric('ยอดรวม VAT (บาท)', purchase_report_money(total_base + total_vat))
+            except ValueError:
+                st.info('กรอกยอดเงินในตารางให้ครบและถูกต้อง เพื่อแสดงยอดรวมอัตโนมัติ')
+        note = st.text_area('หมายเหตุ', max_chars=2000, key=f'purchase_doc_note_{version}')
+        saved = st.button('บันทึกเอกสาร', type='primary', use_container_width=True, key=f'purchase_doc_save_{version}')
     if saved:
         try:
             if not number.strip():
                 raise ValueError('กรุณากรอกเลขที่เอกสาร')
             allocations = purchase_document_allocation_rows(edited)
-            base_cents, vat_cents = purchase_document_cents(base), purchase_document_cents(vat)
-            if base_cents != sum(r['base_cents'] for r in allocations) or vat_cents != sum(r['vat_cents'] for r in allocations):
-                raise ValueError('ยอดก่อน VAT และ VAT ที่แบ่งแต่ละแผน ต้องรวมตรงกับยอดทั้งเอกสาร')
+            base_cents = sum(r['base_cents'] for r in allocations)
+            vat_cents = sum(r['vat_cents'] for r in allocations)
+            if base_cents > 99999999999 or vat_cents > 99999999999:
+                raise ValueError('ยอดก่อน VAT หรือ VAT รวมทั้งเอกสารต้องไม่เกิน 999,999,999.99 บาท')
             data = {'request_key': str(uuid.uuid4()), 'doc_type': doctype, 'document_no': number.strip(),
                 'document_date': docdate.isoformat(), 'supplier': supplier.strip(), 'base_cents': base_cents, 'vat_cents': vat_cents,
                 'pr_document_id': pr_id, 'pr_number': prs[pr_id]['document_no'] if pr_id else '', 'allocations': allocations, 'note': note,
@@ -7869,6 +7892,9 @@ def render_purchase_document_entry():
             render_purchase_document_confirmation(token)
         except ValueError as exc:
             st.error(str(exc))
+
+    render_purchase_document_attachment_placeholder('purchase_doc_entry_attachment',
+        'บันทึก PR/PO และยืนยันเอกสารก่อน จากนั้นไปที่ ภาพรวม / ค้นหา เพื่อเลือกเอกสารและแนบไฟล์ต้นฉบับ')
 
 
 def purchase_document_display_rows(rows):
@@ -8031,7 +8057,11 @@ def render_purchase_document_detail(document_id):
                         st.rerun()
                 except ValueError as exc:
                     st.error(str(exc))
-    with st.expander('ไฟล์แนบรายการต้นฉบับ'):
+    with st.container(border=True):
+        st.markdown('#### 📎 ไฟล์แนบรายการต้นฉบับ')
+        st.caption('ไฟล์แนบของ '+d['doc_type']+' '+d['document_no'])
+        if d['status'] != 'active':
+            st.info('เอกสารนี้ยกเลิกแล้ว เปิดดาวน์โหลดไฟล์เดิมได้ แต่แนบไฟล์เพิ่มไม่ได้')
         render_purchase_document_files(detail)
     if d['status'] == 'active':
         with st.expander('ยกเลิกเอกสารที่บันทึกผิด (เก็บประวัติ)'):
@@ -8079,6 +8109,9 @@ def render_purchase_document_report(category='', title='ภาพรวมเอ
     except (ValueError, requests.RequestException) as exc:
         st.error(str(exc))
         return
+    if not report['rows']:
+        render_purchase_document_attachment_placeholder(prefix+'_attachment',
+            'ยังไม่มีเอกสารให้แนบไฟล์ในผลค้นหาหน้านี้ หากยังไม่ได้บันทึก ให้ไปที่ บันทึก PR/PO ก่อน หากบันทึกแล้ว ให้ปรับตัวกรองหรือเปลี่ยนหน้าค้นหาเอกสาร')
     st.multiselect('กรองแผนงาน (เลือกได้หลายแผน)', sorted(set(report['plans']) | set(plans)), accept_new_options=True, key=prefix+'_plans')
     if report.get('plans_truncated'):
         st.caption('มีแผนมากกว่า 2,000 แผน พิมพ์เลขแผนเพิ่มได้')
