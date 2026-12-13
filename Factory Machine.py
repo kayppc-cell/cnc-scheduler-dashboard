@@ -7353,6 +7353,252 @@ def render_monthly_expenses():
             st.error(str(exc))
 
 
+PURCHASE_REPORT_KINDS = {
+    "สรุป Standard Part": "parts", "สรุปวัสดุ": "materials", "สรุปงานจ้างภายนอก": "external",
+}
+PURCHASE_REPORT_TITLES = {"parts": "สรุปรายการสั่งซื้อ Standard Part", "materials": "สรุปรายการสั่งซื้อวัสดุ",
+                          "external": "สรุปรายการจ้างภายนอก"}
+PURCHASE_REPORT_QUICK = {"ทั้งหมด (ไม่รวมยกเลิก)": "active", "ยังรับ/ใช้ไม่ครบ": "pending",
+                         "มีรายการรับ/ใช้จริง": "actual", "รับ/ใช้ครบ": "complete", "ยกเลิก": "cancelled"}
+
+
+def purchase_report_money(cents):
+    from decimal import Decimal, localcontext
+    if cents is None:
+        return "ข้อมูลไม่ครบ"
+    number = int(cents)
+    with localcontext() as ctx:
+        ctx.prec = max(28, len(str(abs(number))) + 4)
+        return f"{Decimal(number)/100:,.2f}"
+
+
+def purchase_report_quantity(value):
+    from decimal import Decimal, InvalidOperation
+    try:
+        number = Decimal(str(value))
+        if not number.is_finite():
+            return "ข้อมูลไม่ครบ"
+        return format(number, ',.4f').rstrip('0').rstrip('.')
+    except (InvalidOperation, ValueError):
+        return "ข้อมูลไม่ครบ"
+
+
+def purchase_summary_command(payload):
+    if (not st.session_state.get("purchase_authenticated")
+            or st.session_state.get("current_view") != "🛒 จัดซื้อและต้นทุนแผนงาน"):
+        raise ValueError("กรุณาเข้าสู่โหมดจัดซื้อก่อน")
+    if payload.get("kind") not in PURCHASE_REPORT_TITLES:
+        raise ValueError("ประเภทรายงานไม่ถูกต้อง")
+    response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/rpc/tpc_purchase_summary",
+        headers=flow_api_headers(write=True), json={"p_data": payload}, timeout=25)
+    if response.status_code == 404:
+        raise ValueError("กรุณารัน TPC_Purchase_Reports_Setup.sql ก่อนเปิดรายงานครั้งแรก")
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise ValueError("ยังอ่านรายงานจัดซื้อไม่ได้ กรุณาอัปเดตข้อมูลอีกครั้ง") from exc
+    if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
+        raise ValueError(result.get("message", "อ่านรายงานจัดซื้อไม่สำเร็จ") if isinstance(result, dict) else "อ่านรายงานจัดซื้อไม่สำเร็จ")
+    if result.get("report_version") != 1 or result.get("kind") != payload["kind"]:
+        raise ValueError("รูปแบบรายงานไม่ตรง กรุณาอัปเดต SQL รายงานจัดซื้อ")
+    return result
+
+
+def reset_purchase_report_filters(prefix):
+    st.session_state[prefix + "_plans"] = []
+    st.session_state[prefix + "_suppliers"] = []
+    st.session_state[prefix + "_keyword"] = ""
+    st.session_state[prefix + "_quick"] = next(iter(PURCHASE_REPORT_QUICK))
+    st.session_state[prefix + "_offset"] = 0
+    st.session_state.pop(prefix + "_print", None)
+
+
+def purchase_report_plan_rows(report):
+    return [{"แผนงาน": r["plan_code"] or "ไม่ระบุแผน", "จำนวนรายการ": r["record_count"],
+        "ยอดสั่งซื้อ (บาท)": purchase_report_money(r["ordered_cents"]),
+        "ต้นทุนรับ/ใช้จริง (บาท)": purchase_report_money(r["actual_cents"]),
+        "คงเหลือตามยอดสั่ง (บาท)": purchase_report_money(r["remaining_cents"]),
+        "ข้อมูลจำนวน/ราคาไม่ครบ": r["invalid_count"], "รายการราคาศูนย์ที่ต้องตรวจ": r["zero_price_count"]}
+        for r in report["plans"]]
+
+
+def purchase_report_detail_rows(report):
+    return [{"แผนงาน": r["plan_code"] or "ไม่ระบุแผน", "เลขที่เอกสาร": r["document_no"],
+        "Drawing": r["drawing_name"], "รายการ": r["item_name"], "ผู้ขาย/ผู้รับจ้าง": r["supplier"],
+        "จำนวนสั่ง": purchase_report_quantity(r["qty"]), "หน่วย": r["unit"],
+        "ราคาสั่ง/หน่วย": purchase_report_quantity(r["unit_price"]),
+        "ยอดสั่งซื้อ (บาท)": purchase_report_money(r["ordered_cents"]),
+        "จำนวนรับ/ใช้จริง": purchase_report_quantity(r["actual_qty"]),
+        "ราคาจริง/หน่วย": purchase_report_quantity(r["actual_unit_price"]),
+        "ต้นทุนรับ/ใช้จริง (บาท)": purchase_report_money(r["actual_cents"]),
+        "คงเหลือตามยอดสั่ง (บาท)": purchase_report_money(r["remaining_cents"]),
+        "สถานะ": r["status"] or "ไม่ระบุ", "หมายเหตุ": r["note"], "เหตุผลยกเลิก": r["cancel_reason"]}
+        for r in report["rows"]]
+
+
+def build_purchase_summary_print_document(report, summary_only, printed_at):
+    totals = report["totals"]
+    if len(report["plans"]) != totals["plan_count"]:
+        raise ValueError("ข้อมูลสรุปแผนยังไม่ครบ กรุณากรองแผนงานให้แคบลงก่อนพิมพ์")
+    for name in ("ordered_cents", "actual_cents", "remaining_cents"):
+        if sum(int(r[name]) for r in report["plans"]) != int(totals[name]):
+            raise ValueError("ยอดสรุปแผนไม่ตรงกับยอดรวม กรุณาโหลดรายงานใหม่")
+    if not summary_only:
+        if report["offset"] != 0 or len(report["rows"]) != totals["record_count"]:
+            raise ValueError("รายละเอียดพิมพ์ยังไม่ครบทุกหน้า กรุณาเตรียมข้อมูลทั้งหมดก่อน")
+        for name in ("ordered_cents", "actual_cents", "remaining_cents"):
+            if sum(int(r[name]) for r in report["rows"] if r["active"] and r[name] is not None) != int(totals[name]):
+                raise ValueError("ยอดรายละเอียดไม่ตรงกับยอดรวม กรุณาโหลดรายงานใหม่")
+    esc = lambda v: html.escape(str(v))
+    filters = report["filters"]
+    plans = ", ".join(v or "ไม่ระบุแผน" for v in filters["plans"]) or "ทุกแผน"
+    suppliers = ", ".join(v or "ไม่ระบุผู้ขาย" for v in filters["suppliers"]) or "ทุกราย"
+    quick = next((label for label,value in PURCHASE_REPORT_QUICK.items() if value == filters["quick"]), filters["quick"])
+    summary = []
+    for row in purchase_report_plan_rows(report):
+        summary.append("<tr>" + "".join("<td" + (" class='num' align='right' nowrap" if name != "แผนงาน" else "") + ">" + esc(row[name]) + "</td>" for name in ("แผนงาน","จำนวนรายการ","ยอดสั่งซื้อ (บาท)","ต้นทุนรับ/ใช้จริง (บาท)","คงเหลือตามยอดสั่ง (บาท)")) + "</tr>")
+    detail = ""
+    if not summary_only:
+        body = []
+        for r in report["rows"]:
+            doc = esc(r["document_no"]) + ("<br>Drawing: " + esc(r["drawing_name"]) if r["drawing_name"] else "")
+            item = esc(r["item_name"]) + ("<br>ผู้ขาย: " + esc(r["supplier"]) if r["supplier"] else "")
+            ordered = esc(purchase_report_quantity(r["qty"])) + " " + esc(r["unit"]) + "<br>× " + esc(purchase_report_quantity(r["unit_price"]))
+            actual = esc(purchase_report_quantity(r["actual_qty"])) + " " + esc(r["unit"]) + "<br>× " + esc(purchase_report_quantity(r["actual_unit_price"]))
+            row = [esc(r["plan_code"] or "ไม่ระบุแผน"),doc,item,ordered,purchase_report_money(r["ordered_cents"]),
+                   actual,purchase_report_money(r["actual_cents"]),purchase_report_money(r["remaining_cents"]),esc(r["status"] or "ไม่ระบุ")]
+            body.append("<tbody><tr" + (" class='cancelled'" if not r["active"] else "") + ">" + "".join("<td" + (" class='num' align='right' nowrap" if i in (4,6,7) else "") + ">" + v + "</td>" for i,v in enumerate(row)) + "</tr>")
+            notes = [r["note"]] if r["note"] else []
+            if r["cancel_reason"]:
+                notes.append("เหตุผลยกเลิก: " + r["cancel_reason"])
+            if not r["ordered_valid"] or not r["actual_valid"]:
+                notes.append("ข้อมูลจำนวน/ราคาไม่ครบ ยอดที่คำนวณไม่ได้ไม่นับรวม")
+            if notes:
+                body.append("<tr><td colspan='9'>" + esc(" / ".join(notes)) + "</td></tr>")
+            body.append("</tbody>")
+        cols = "".join(f"<col style='width:{n}%' width='{n}%'>" for n in (8,12,22,12,9,12,9,9,7))
+        headers = ("แผนงาน","เอกสาร / Drawing","รายการ / ผู้ขาย","จำนวนสั่ง × ราคา","ยอดสั่ง (บาท)","รับ/ใช้จริง × ราคา","ต้นทุนจริง (บาท)","คงเหลือ (บาท)","สถานะ")
+        detail = "<h2>รายละเอียดตามตัวกรอง</h2><table class='details' width='100%' border='1' cellspacing='0' cellpadding='5'><colgroup>" + cols + "</colgroup><thead><tr>" + "".join("<th>"+esc(h)+"</th>" for h in headers) + "</tr></thead>" + "".join(body) + "</table>"
+    warnings = ""
+    if totals["invalid_count"]:
+        warnings += f"<p>ข้อมูลจำนวน/ราคาไม่ครบ {totals['invalid_count']:,} รายการ ยอดส่วนที่คำนวณไม่ได้ไม่นับรวม</p>"
+    if totals["zero_price_count"]:
+        warnings += f"<p>มีรายการจำนวนมากกว่า 0 แต่ราคาเป็น 0 จำนวน {totals['zero_price_count']:,} รายการ กรุณาตรวจราคา</p>"
+    return f"""<!doctype html><html lang="th"><head><meta charset="utf-8"><title>TPC {esc(PURCHASE_REPORT_TITLES[report['kind']])}</title>
+    <style>@page{{size:A4 landscape;margin:10mm}}body{{font-family:'Angsana New',Tahoma,sans-serif;font-size:17px;color:#111}}h1{{font-size:25px;margin:0 0 6px}}h2{{font-size:21px;margin:14px 0 6px}}p{{margin:4px 0}}
+    table{{border-collapse:collapse;width:100%;margin-top:8px}}th,td{{border:1px solid #788596;padding:5px;text-align:left;vertical-align:top;overflow-wrap:anywhere}}
+    th{{background:#dce5ef}}.details{{table-layout:fixed}}.num{{text-align:right;white-space:nowrap}}thead{{display:table-header-group}}tbody,tr{{break-inside:avoid;page-break-inside:avoid}}.cancelled{{background:#f3f3f3;color:#666}}</style></head><body>
+    <h1>{esc(PURCHASE_REPORT_TITLES[report['kind']])}</h1><p>แผนงาน: {esc(plans)} | ผู้ขาย/ผู้รับจ้าง: {esc(suppliers)}</p>
+    <p>ตัวกรองด่วน: {esc(quick)} | ค้นหา: {esc(filters['keyword'] or 'ไม่ได้ระบุ')} | จัดทำเมื่อ {esc(printed_at)}</p>
+    <p>ข้อมูลสะสมตามรายการจัดซื้อประเภท {esc(report['item_type'])} ยอดรับ/ใช้จริงยังไม่ใช่ยอดชำระเงิน รายการยกเลิกไม่นับรวมยอด</p>
+    <table width="100%" border="1" cellspacing="0" cellpadding="5"><thead><tr><th>แผนงาน</th><th>จำนวนรายการ</th><th>ยอดสั่งซื้อ (บาท)</th><th>ต้นทุนรับ/ใช้จริง (บาท)</th><th>คงเหลือตามยอดสั่ง (บาท)</th></tr></thead><tbody>{''.join(summary)}</tbody></table>
+    <p><b>รวม {totals['plan_count']:,} แผน / {totals['record_count']:,} รายการ: ยอดสั่งซื้อ {purchase_report_money(totals['ordered_cents'])} บาท | รับ/ใช้จริง {purchase_report_money(totals['actual_cents'])} บาท | คงเหลือ {purchase_report_money(totals['remaining_cents'])} บาท</b></p>
+    {warnings}{detail}</body></html>"""
+
+
+def render_purchase_summary_print_button(report, summary_only):
+    document = build_purchase_summary_print_document(report, summary_only, get_bangkok_now().strftime("%d/%m/%Y %H:%M:%S"))
+    encoded = base64.b64encode(document.encode("utf-8")).decode("ascii")
+    label = "พิมพ์สรุปแยกแผน / บันทึก PDF" if summary_only else "พิมพ์สรุปพร้อมรายการทั้งหมดตามตัวกรอง / บันทึก PDF"
+    components.html("""<button onclick="printPurchaseSummary()" style="background:#b91c1c;color:white;border:0;border-radius:7px;padding:10px 16px;cursor:pointer;font-family:Tahoma,sans-serif">""" + label + """</button>
+    <script>function printPurchaseSummary(){const w=window.open('','_blank');if(!w){alert('กรุณาอนุญาต Pop-up เพื่อพิมพ์');return;}
+    const doc=new TextDecoder('utf-8').decode(Uint8Array.from(atob('""" + encoded + """'),c=>c.charCodeAt(0)));
+    w.document.open();w.document.write(doc);w.document.close();w.focus();setTimeout(()=>w.print(),500);}</script>""", height=55)
+
+
+@st.fragment
+def render_purchase_summary_report(kind):
+    if (not st.session_state.get("purchase_authenticated")
+            or st.session_state.get("current_view") != "🛒 จัดซื้อและต้นทุนแผนงาน"):
+        return
+    st.markdown("### " + PURCHASE_REPORT_TITLES[kind])
+    st.caption("แยกยอดสั่งซื้อกับต้นทุนรับ/ใช้จริงตามแผนงาน ไม่รวมรายการยกเลิก และยังไม่ใช่ยอดชำระเงิน")
+    st.caption("ใช้ราคาที่บันทึกในรายการจัดซื้อเดิม ไม่คำนวณ VAT เพิ่ม")
+    if kind == "external":
+        st.caption("ใช้รายการจัดซื้อประเภทงานจ้าง Maker ที่บันทึกราคาไว้ การส่ง Drawing ออกอย่างเดียวยังไม่มีจำนวนเงินให้รวม")
+    prefix = "purchase_report_" + kind
+    quick_label = tpc_filter_shortcuts("ตัวกรองด่วน", list(PURCHASE_REPORT_QUICK), key=prefix + "_quick")
+    st.button("ล้างตัวกรองรายงานนี้", key=prefix + "_reset", on_click=reset_purchase_report_filters, args=(prefix,))
+    if st.button("อัปเดตรายงานล่าสุด", key=prefix + "_refresh"):
+        st.session_state.pop(prefix + "_print", None)
+    # Widget callbacks commit before rerun: one report request provides the rows and dropdown options.
+    filters = {"kind": kind, "plans": st.session_state.get(prefix + "_plans", []),
+        "suppliers": st.session_state.get(prefix + "_suppliers", []),
+        "keyword": st.session_state.get(prefix + "_keyword", "").strip(), "quick": PURCHASE_REPORT_QUICK[quick_label]}
+    signature = hashlib.sha256(json.dumps(filters, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if st.session_state.get(prefix + "_filter_signature") != signature:
+        st.session_state[prefix + "_filter_signature"] = signature
+        st.session_state[prefix + "_offset"] = 0
+        st.session_state.pop(prefix + "_print", None)
+    offset = st.session_state.get(prefix + "_offset", 0)
+    try:
+        report = purchase_summary_command({**filters, "offset": offset, "limit": 200})
+    except (ValueError, requests.RequestException) as exc:
+        st.error(str(exc))
+        return
+    a,b = st.columns(2)
+    plan_options = sorted(set(report["options"]["plans"]) | set(filters["plans"]))
+    supplier_options = sorted(set(report["options"]["suppliers"]) | set(filters["suppliers"]))
+    a.multiselect("เลือกแผนงาน (เลือกได้หลายแผน)", plan_options, key=prefix + "_plans", format_func=lambda v:v or "ไม่ระบุแผน")
+    b.multiselect("เลือกผู้ขาย/ผู้รับจ้าง", supplier_options, key=prefix + "_suppliers", format_func=lambda v:v or "ไม่ระบุผู้ขาย")
+    st.text_input("ค้นหาแผน / เอกสาร / Drawing / รายการ / ผู้ขาย", max_chars=250, key=prefix + "_keyword")
+    if report["options"]["plans_truncated"] or report["options"]["suppliers_truncated"]:
+        st.info("ตัวเลือกแสดงสูงสุด 2,000 ชื่อ ใช้ช่องค้นหาเพื่อค้นหารายการชื่ออื่น ยอดรายงานนับครบตามตัวกรอง")
+    total = report["totals"]
+    if offset and offset >= total["record_count"]:
+        st.session_state[prefix + "_offset"] = max(0,((total["record_count"]-1)//200)*200)
+        st.rerun()
+    cached_print = st.session_state.get(prefix + "_print")
+    if cached_print and cached_print["revision"] != report["revision"]:
+        cached_print = None
+        st.session_state.pop(prefix + "_print", None)
+    c1,c2,c3,c4 = st.columns(4)
+    c1.metric("แผน / รายการตามตัวกรอง", f"{total['plan_count']:,} แผน / {total['record_count']:,} รายการ")
+    c2.metric("ยอดสั่งซื้อ", purchase_report_money(total["ordered_cents"]) + " บาท")
+    c3.metric("ต้นทุนรับ/ใช้จริง", purchase_report_money(total["actual_cents"]) + " บาท")
+    c4.metric("คงเหลือตามยอดสั่ง", purchase_report_money(total["remaining_cents"]) + " บาท")
+    if total["invalid_count"]:
+        st.warning(f"ข้อมูลจำนวน/ราคาไม่ครบ {total['invalid_count']:,} รายการ ยอดส่วนที่คำนวณไม่ได้ยังไม่นับรวม")
+    if total["zero_price_count"]:
+        st.warning(f"มี {total['zero_price_count']:,} รายการที่จำนวนมากกว่า 0 แต่ราคาเป็น 0 กรุณาตรวจว่าเป็นรายการไม่มีค่าใช้จ่ายหรือยังไม่ได้กรอกราคา")
+    st.caption("คงเหลือคิดแยกแต่ละรายการจากยอดสั่งลบยอดรับ/ใช้จริง หากติดลบแสดง 0 ไม่หักกลบกับรายการอื่น")
+    if not report["plans"]:
+        st.info("ไม่พบรายการตามตัวกรองนี้")
+    else:
+        st.markdown("#### สรุปยอดแยกแต่ละแผนงาน")
+        st.dataframe(pd.DataFrame(purchase_report_plan_rows(report)), hide_index=True, use_container_width=True)
+    if len(report["plans"]) < total["plan_count"]:
+        st.warning("สรุปแสดงสูงสุด 5,000 แผน กรุณากรองให้แคบลงก่อนพิมพ์ ยอดรวมด้านบนนับครบ")
+    if report["rows"]:
+        st.markdown("#### รายละเอียดรายการตามตัวกรอง")
+        st.dataframe(pd.DataFrame(purchase_report_detail_rows(report)), hide_index=True, use_container_width=True)
+        st.caption(f"แสดง {offset+1:,}–{offset+len(report['rows']):,} จาก {total['record_count']:,} รายการ ยอดสรุปนับครบทุกหน้า")
+        a,b = st.columns(2)
+        if a.button("หน้าก่อน", key=prefix + "_prev", disabled=offset==0):
+            st.session_state[prefix + "_offset"] = max(0,offset-200)
+            st.rerun()
+        if b.button("หน้าถัดไป", key=prefix + "_next", disabled=offset+200>=total["record_count"]):
+            st.session_state[prefix + "_offset"] = offset+200
+            st.rerun()
+    st.markdown("#### พิมพ์ / บันทึก PDF ตามตัวกรอง")
+    if len(report["plans"]) == total["plan_count"]:
+        render_purchase_summary_print_button(report, True)
+        full = report if offset==0 and len(report["rows"])==total["record_count"] else cached_print
+        if full:
+            render_purchase_summary_print_button(full, False)
+        elif total["record_count"] > 5000:
+            st.info("พิมพ์รายละเอียดได้ครั้งละไม่เกิน 5,000 รายการ กรุณากรองแผน ผู้ขาย หรือคำค้นให้แคบลง")
+        elif st.button("เตรียมพิมพ์รายละเอียดทุกหน้าตามตัวกรอง", key=prefix + "_prepare_print"):
+            try:
+                full = purchase_summary_command({**filters, "offset": 0, "limit": 5000})
+                if len(full["rows"]) != full["totals"]["record_count"]:
+                    raise ValueError("รายละเอียดเกินช่วงพิมพ์ กรุณากรองให้แคบลง")
+                st.session_state[prefix + "_print"] = full
+                st.rerun()
+            except (ValueError, requests.RequestException) as exc:
+                st.error(str(exc))
+
+
 def render_purchase_cost_module():
     st.markdown("## 🛒 จัดซื้อและต้นทุนแผนงาน")
     st.caption("Purchasing & Project Cost Control — แยกข้อมูลต้นทุนออกจากคิว Production และ Step")
@@ -7388,9 +7634,13 @@ def render_purchase_cost_module():
             st.rerun()
 
     purchase_section = st.radio(
-        "เลือกส่วนงานจัดซื้อ", ["ต้นทุนแผนงาน", "ค่าใช้จ่ายประจำเดือน"], horizontal=True, key="purchase_section_v1")
+        "เลือกส่วนงานจัดซื้อ", ["ต้นทุนแผนงาน", "ค่าใช้จ่ายประจำเดือน", *PURCHASE_REPORT_KINDS], horizontal=True, key="purchase_section_v1")
     if purchase_section == "ค่าใช้จ่ายประจำเดือน":
         render_monthly_expenses()
+        return
+
+    if purchase_section in PURCHASE_REPORT_KINDS:
+        render_purchase_summary_report(PURCHASE_REPORT_KINDS[purchase_section])
         return
 
     costs, fetch_error = fetch_purchase_costs()
