@@ -7767,9 +7767,11 @@ def purchase_document_vat_cents(value):
     return purchase_document_cents(value)
 
 
-def purchase_document_row_amounts(item):
+def purchase_document_row_amounts(item, *, preview=False):
     from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-    base = purchase_document_cents(item.get('ก่อน VAT (บาท)'))
+    amount = item.get('ก่อน VAT (บาท)')
+    blank = amount is None or (isinstance(amount,str) and not amount.strip()) or (not isinstance(amount,str) and pd.isna(amount))
+    base = 0 if preview and blank else purchase_document_cents(amount)
     value = item.get('VAT (%)')
     rate = None
     if value is not None and not (isinstance(value, str) and not value.strip()) and not (not isinstance(value, str) and pd.isna(value)):
@@ -7791,31 +7793,82 @@ def purchase_document_vat_rate_label(value):
     return '—' if value is None else format(Decimal(str(value)).normalize(), 'f') + '%'
 
 
+def purchase_document_cost_type_label(row):
+    if row.get('item_type') == 'ค่าใช้จ่ายอื่น' and row.get('cost_detail'):
+        return 'ค่าใช้จ่ายอื่น: ' + str(row['cost_detail'])
+    return purchase_cost_type_label(row.get('item_type', ''))
+
+
+def purchase_document_grid_rows(seed, edits):
+    columns = ('แผนงาน', 'ประเภทต้นทุน', 'ก่อน VAT (บาท)', 'VAT (%)')
+    rows = [{c: r.get(c) for c in columns} for r in seed]
+    for position, values in (edits.get('edited_rows') or {}).items():
+        try:
+            index = int(position)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= index < len(rows):
+            rows[index].update({c: v for c, v in values.items() if c in columns})
+    removed = set(edits.get('deleted_rows') or [])
+    rows = [row for i, row in enumerate(rows) if i not in removed]
+    rows.extend({c: r.get(c) for c in columns} for r in (edits.get('added_rows') or []))
+    return rows
+
+
+def render_purchase_document_cost_grid(version):
+    columns = ('แผนงาน', 'ประเภทต้นทุน', 'ก่อน VAT (บาท)', 'VAT (%)')
+    state = st.session_state.get('_tpc_purchase_doc_cost_grid')
+    if not state or state['version'] != version:
+        state = {'version':version, 'epoch':0, 'free_text':False, 'seed':[
+            {'แผนงาน':'', 'ประเภทต้นทุน':'Material', 'ก่อน VAT (บาท)':'0.00', 'VAT (%)':''}]}
+        st.session_state['_tpc_purchase_doc_cost_grid'] = state
+    key = f"purchase_doc_cost_grid_v263_{version}_{state['epoch']}"
+    edited_rows = purchase_document_grid_rows(state['seed'], st.session_state.get(key, {}))
+    free_text = any(r.get('ประเภทต้นทุน') == 'ค่าใช้จ่ายอื่น' for r in edited_rows)
+    if state['free_text'] and any(not isinstance(r.get('ประเภทต้นทุน'),str) or not r['ประเภทต้นทุน'].strip() for r in edited_rows):
+        free_text = True
+    if free_text != state['free_text']:
+        # Snapshot all edits before changing the column widget. This preserves values,
+        # additions and deletions while switching from the picker to in-cell text.
+        state.update(seed=edited_rows, free_text=free_text, epoch=state['epoch']+1)
+        key = f"purchase_doc_cost_grid_v263_{version}_{state['epoch']}"
+    known = [purchase_cost_type_label(k) for k in PURCHASE_DOCUMENT_TYPES]
+    custom = sorted({r['ประเภทต้นทุน'] for r in edited_rows
+        if isinstance(r.get('ประเภทต้นทุน'),str) and r['ประเภทต้นทุน'].strip() and r['ประเภทต้นทุน'] not in known})
+    if state['free_text']:
+        st.caption('พิมพ์ชื่อค่าใช้จ่ายแทนคำว่า ค่าใช้จ่ายอื่น ในช่องประเภทต้นทุนเดิมได้เลย เช่น ค่าสอบเทียบ หรือ ค่าเช่าเครน')
+        type_column = st.column_config.TextColumn('ประเภทต้นทุน', max_chars=250, required=False)
+    else:
+        st.caption('เลือกประเภทต้นทุนจากรายการ หากต้องการพิมพ์ชื่อเอง ให้เลือก ค่าใช้จ่ายอื่น แล้วพิมพ์แทนในช่องเดียวกัน')
+        type_column = st.column_config.SelectboxColumn('ประเภทต้นทุน', options=known+custom, required=True)
+    return st.data_editor(pd.DataFrame(state['seed'],columns=columns), num_rows='dynamic', hide_index=True,
+        use_container_width=True, key=key, column_config={
+            'แผนงาน':st.column_config.TextColumn(required=True), 'ประเภทต้นทุน':type_column,
+            'ก่อน VAT (บาท)':st.column_config.TextColumn(required=False, help='เว้นว่างเพื่อล้างยอดในสรุป; ก่อนบันทึกให้กรอกครบหรือลบแถวที่ไม่ใช้'),
+            'VAT (%)':st.column_config.TextColumn(default='', required=False, help='กรอก 7 เพื่อคิด VAT 7%; เว้นว่างไม่คิด VAT')})
+
+
 def purchase_document_allocation_rows(edited):
     rows = []
     seen = set()
-    reverse = {purchase_cost_type_label(k): k for k in PURCHASE_DOCUMENT_TYPES}
+    reverse = {name.casefold():k for k in PURCHASE_DOCUMENT_TYPES for name in (k,purchase_cost_type_label(k))}
     for item in edited.to_dict('records'):
         plan_value = item.get('แผนงาน')
         plan = plan_value.strip() if isinstance(plan_value, str) else ''
-        kind = reverse.get(item.get('ประเภทต้นทุน'))
-        if not plan or len(plan) > 100 or kind is None:
+        kind_value = item.get('ประเภทต้นทุน')
+        typed = kind_value.strip() if isinstance(kind_value,str) else ''
+        kind = reverse.get(typed.casefold(),typed)
+        if not plan or len(plan) > 100 or not kind or len(kind)>250:
             raise ValueError('กรุณากรอกแผนงานและประเภทต้นทุนให้ครบทุกแถว')
         key = (plan, kind)
         if key in seen:
             raise ValueError('แผนและประเภทต้นทุนซ้ำกัน กรุณารวมยอดไว้แถวเดียว')
         seen.add(key)
-        detail_value = item.get('รายละเอียดเพิ่มเติม')
-        detail = detail_value.strip() if isinstance(detail_value, str) else ''
-        if len(detail) > 500:
-            raise ValueError('รายละเอียดเพิ่มเติมต้องไม่เกิน 500 ตัวอักษร')
-        if kind == 'ค่าใช้จ่ายอื่น' and not detail:
-            raise ValueError('เมื่อเลือกค่าใช้จ่ายอื่น กรุณาพิมพ์ว่าเป็นค่าอะไรในช่องรายละเอียดเพิ่มเติม')
         amounts = purchase_document_row_amounts(item)
         base, vat = amounts['base_cents'], amounts['vat_cents']
         if base + vat == 0:
             raise ValueError('ยอดรวมของแต่ละแถวต้องมากกว่า 0')
-        rows.append({'plan_code': plan, 'item_type': kind, 'cost_detail': detail, **amounts})
+        rows.append({'plan_code': plan, 'item_type': kind, 'cost_detail': '', **amounts})
     if not 1 <= len(rows) <= 200:
         raise ValueError('แบ่งยอดได้ 1–200 แถวต่อเอกสาร')
     return rows
@@ -7837,7 +7890,7 @@ def render_purchase_document_confirmation(token):
     st.write(f"{data['doc_type']} {data['document_no']} | {datetime.strptime(data['document_date'], '%Y-%m-%d').strftime('%d/%m/%Y')}")
     if data.get('pr_number'):
         st.write('อ้างอิง PR '+data['pr_number'])
-    st.dataframe(pd.DataFrame([{'แผนงาน': r['plan_code'], 'ประเภท': purchase_cost_type_label(r['item_type']), 'รายละเอียดเพิ่มเติม': r.get('cost_detail', ''),
+    st.dataframe(pd.DataFrame([{'แผนงาน': r['plan_code'], 'ประเภท': purchase_document_cost_type_label(r),
         'VAT (%)': purchase_document_vat_rate_label(r.get('vat_rate')), 'ก่อน VAT': purchase_report_money(r['base_cents']), 'VAT': purchase_report_money(r['vat_cents']),
         'รวม VAT': purchase_report_money(r['base_cents'] + r['vat_cents'])} for r in data['allocations']]), hide_index=True)
     st.write(f"ก่อน VAT {purchase_report_money(data['base_cents'])} + VAT {purchase_report_money(data['vat_cents'])} = {purchase_report_money(data['base_cents'] + data['vat_cents'])} บาท")
@@ -7910,18 +7963,12 @@ def render_purchase_document_entry():
         supplier = c.text_input('ผู้ขาย/ผู้รับจ้าง', max_chars=250, key=f'purchase_doc_supplier_{version}')
         totals_box = st.container()
         st.caption('กรอกยอดก่อน VAT แล้วใส่ 7 ในช่อง VAT (%) เพื่อคิดภาษี 7% และรวมยอดด้านบนอัตโนมัติ | เว้นว่างหรือใส่ 0 จะไม่คิด VAT')
-        st.caption('เลือกค่าใช้จ่ายอื่น แล้วพิมพ์ว่าเป็นค่าอะไรในช่องรายละเอียดเพิ่มเติม')
-        edited = st.data_editor(pd.DataFrame([{'แผนงาน': '', 'ประเภทต้นทุน': 'Material', 'รายละเอียดเพิ่มเติม': '', 'ก่อน VAT (บาท)': '0.00', 'VAT (%)': ''}]),
-            num_rows='dynamic', hide_index=True, use_container_width=True, key=f'purchase_doc_alloc_rate_v260_{version}',
-            column_config={'แผนงาน': st.column_config.TextColumn(required=True),
-                'ประเภทต้นทุน': st.column_config.SelectboxColumn(options=[purchase_cost_type_label(k) for k in PURCHASE_DOCUMENT_TYPES], required=True),
-                'รายละเอียดเพิ่มเติม': st.column_config.TextColumn(max_chars=500, help='ระบุเมื่อเลือกค่าใช้จ่ายอื่น; ประเภทอื่นกรอกเพิ่มได้'),
-                'ก่อน VAT (บาท)': st.column_config.TextColumn(required=True),
-                'VAT (%)': st.column_config.TextColumn(default='', required=False, help='กรอก 7 เพื่อคิด VAT 7%; เว้นว่างไม่คิด VAT')})
+        edited = render_purchase_document_cost_grid(version)
+        st.caption('ล้างยอดเงินให้ว่างได้ ยอดสรุปจะนับเป็น 0; ก่อนบันทึกให้กรอกแถวให้ครบหรือลบแถวที่ไม่ใช้')
         with totals_box:
             st.markdown('**ยอดรวมทั้งเอกสาร (คำนวณอัตโนมัติ)**')
             try:
-                calculated = [purchase_document_row_amounts(r) for r in edited.to_dict('records')]
+                calculated = [purchase_document_row_amounts(r, preview=True) for r in edited.to_dict('records')]
                 total_base = sum(r['base_cents'] for r in calculated)
                 total_vat = sum(r['vat_cents'] for r in calculated)
                 left, middle, right = st.columns(3)
@@ -7965,8 +8012,8 @@ def purchase_document_display_rows(rows, compact=False):
     for r in rows:
         result.append({'ประเภท': r['doc_type'], 'เลขที่เอกสาร': r['document_no'],
             'วันที่เอกสาร': datetime.strptime(r['document_date'], '%Y-%m-%d').strftime('%d/%m/%Y'),
-            'แผนงาน': r['plan_code'], 'ประเภทต้นทุน': purchase_cost_type_label(r['item_type']),
-            'รายละเอียดเพิ่มเติม': r.get('cost_detail', ''), 'VAT (%)': purchase_document_vat_rate_label(r.get('vat_rate')),
+            'แผนงาน': r['plan_code'], 'ประเภทต้นทุน': purchase_document_cost_type_label(r),
+            'VAT (%)': purchase_document_vat_rate_label(r.get('vat_rate')),
             'ผู้ขาย/ผู้รับจ้าง': r['supplier'], 'อ้างอิง PR': r['pr_number'],
             'ก่อน VAT': purchase_report_money(r['base_cents']), 'VAT': purchase_report_money(r['vat_cents']),
             'รวม VAT': purchase_report_money(r['total_cents']),
@@ -8137,9 +8184,7 @@ def render_purchase_document_detail(document_id):
             with st.form('purchase_doc_actual_'+d['id']+'_'+str(d['version'])):
                 values = []
                 for a in allocations:
-                    st.write(a['plan_code']+' | '+purchase_cost_type_label(a['item_type']))
-                    if a.get('cost_detail'):
-                        st.caption(a['cost_detail'])
+                    st.write(a['plan_code']+' | '+purchase_document_cost_type_label(a))
                     left, right = st.columns(2)
                     base = left.text_input('รับ/ใช้จริงก่อน VAT (บาท)', value=purchase_report_money(a['actual_base_cents']), key='purchase_doc_actual_base_'+a['id']+'_'+str(d['version']))
                     vat = right.text_input('VAT รับ/ใช้จริง (บาท)', value=purchase_report_money(a['actual_vat_cents']), key='purchase_doc_actual_vat_'+a['id']+'_'+str(d['version']))
@@ -8547,7 +8592,7 @@ def render_total_project_cost_report(df_db, selected_month, selected_year, rate_
             "Maintenance": safe_float(cats.get("Maintenance"), 0.0),
             "อุปกรณ์เครื่องเขียน": safe_float(cats.get("อุปกรณ์เครื่องเขียน"), 0.0),
             "ของใช้สิ้นเปลือง": safe_float(cats.get("ของใช้สิ้นเปลือง"), 0.0),
-            "ค่าใช้จ่ายอื่น": safe_float(cats.get("ค่าใช้จ่ายอื่น"), 0.0),
+            "ค่าใช้จ่ายอื่น": safe_float(cats.get("ค่าใช้จ่ายอื่น"), 0.0) + sum(safe_float(value, 0.0) for kind, value in cats.items() if kind not in PURCHASE_DOCUMENT_TYPES),
             "ยอดผูกพันจัดซื้อ": committed_cost,
             "ต้นทุนจัดซื้อจริง": purchase_actual_cost,
             "ต้นทุนรวมจริง": machine_cost + purchase_actual_cost
