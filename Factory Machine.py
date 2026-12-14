@@ -7658,6 +7658,12 @@ def render_purchase_summary_report(kind):
 
 # PR/PO document purchasing. Money is stored as integer satang; PR never enters PO cost totals.
 PURCHASE_DOCUMENT_TYPES = ('วัตถุดิบ', 'Part มาตรฐาน', 'งานจ้าง Maker', 'Tool/วัสดุสิ้นเปลือง', 'ค่าใช้จ่ายอื่น')
+PURCHASE_DOCUMENT_FILE_MIMES = {
+    'pdf': 'application/pdf', 'xls': 'application/vnd.ms-excel',
+    'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp',
+}
+PURCHASE_DOCUMENT_FILE_LABEL = 'แนบ Excel/PDF/รูปภาพ JPG, PNG, WEBP (ไม่เกิน 10 MB/ไฟล์, 5 ไฟล์/เอกสาร)'
 PURCHASE_DOCUMENT_MONEY = ('pr_base', 'pr_vat', 'pr_total', 'po_base', 'po_vat', 'po_total',
                            'actual_base', 'actual_vat', 'actual_total', 'remaining')
 PURCHASE_DOCUMENT_LABELS = ('PR ก่อน VAT', 'VAT ของ PR', 'PR รวม VAT', 'PO ก่อน VAT', 'VAT ของ PO', 'PO รวม VAT',
@@ -7743,6 +7749,15 @@ def submit_purchase_document(action, data):
     return False
 
 
+def purchase_document_vat_cents(value):
+    # A blank VAT cell means no VAT amount; other money fields remain strict.
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return 0
+    if not isinstance(value, str) and pd.isna(value):
+        return 0
+    return purchase_document_cents(value)
+
+
 def purchase_document_allocation_rows(edited):
     rows = []
     seen = set()
@@ -7758,7 +7773,7 @@ def purchase_document_allocation_rows(edited):
             raise ValueError('แผนและประเภทต้นทุนซ้ำกัน กรุณารวมยอดไว้แถวเดียว')
         seen.add(key)
         base = purchase_document_cents(item.get('ก่อน VAT (บาท)'))
-        vat = purchase_document_cents(item.get('VAT (บาท)'))
+        vat = purchase_document_vat_cents(item.get('VAT (บาท)'))
         if base + vat == 0:
             raise ValueError('ยอดรวมของแต่ละแถวต้องมากกว่า 0')
         rows.append({'plan_code': plan, 'item_type': kind, 'base_cents': base, 'vat_cents': vat})
@@ -7819,8 +7834,8 @@ def render_purchase_document_attachment_placeholder(key, message):
     with st.container(border=True):
         st.markdown('#### 📎 ไฟล์แนบรายการต้นฉบับ')
         st.info(message)
-        st.file_uploader('แนบรายการต้นฉบับ Excel/PDF (ไม่เกิน 10 MB/ไฟล์, 5 ไฟล์/เอกสาร)',
-            type=['pdf', 'xlsx', 'xls'], disabled=True, key=key+'_file')
+        st.file_uploader(PURCHASE_DOCUMENT_FILE_LABEL,
+            type=list(PURCHASE_DOCUMENT_FILE_MIMES), disabled=True, key=key+'_file')
         st.button('บันทึกไฟล์แนบ', disabled=True, key=key+'_save')
 
 
@@ -7855,17 +7870,17 @@ def render_purchase_document_entry():
         docdate = b.date_input('วันที่เอกสาร *', value=get_bangkok_now().date(), key=f'purchase_doc_date_{version}')
         supplier = c.text_input('ผู้ขาย/ผู้รับจ้าง', max_chars=250, key=f'purchase_doc_supplier_{version}')
         totals_box = st.container()
-        st.caption('กรอกยอดก่อน VAT และ VAT ในตารางนี้เพียงจุดเดียว ระบบรวมยอดทั้งเอกสารให้ด้านบน | แผนเดียวใช้ 1 แถว | ไม่มี VAT ให้กรอก 0')
+        st.caption('กรอกยอดก่อน VAT และ VAT ในตารางนี้เพียงจุดเดียว ระบบรวมยอดทั้งเอกสารให้ด้านบน | แผนเดียวใช้ 1 แถว | ช่อง VAT ว่างนับเป็น 0 และกรอกยอดภาษีตามเอกสารได้')
         edited = st.data_editor(pd.DataFrame([{'แผนงาน': '', 'ประเภทต้นทุน': 'Material', 'ก่อน VAT (บาท)': '0.00', 'VAT (บาท)': '0.00'}]),
             num_rows='dynamic', hide_index=True, use_container_width=True, key=f'purchase_doc_alloc_{version}',
             column_config={'แผนงาน': st.column_config.TextColumn(required=True),
                 'ประเภทต้นทุน': st.column_config.SelectboxColumn(options=[purchase_cost_type_label(k) for k in PURCHASE_DOCUMENT_TYPES], required=True),
-                'ก่อน VAT (บาท)': st.column_config.TextColumn(required=True), 'VAT (บาท)': st.column_config.TextColumn(required=True)})
+                'ก่อน VAT (บาท)': st.column_config.TextColumn(required=True), 'VAT (บาท)': st.column_config.TextColumn(default='0.00', required=False)})
         with totals_box:
             st.markdown('**ยอดรวมทั้งเอกสาร (คำนวณอัตโนมัติ)**')
             try:
                 total_base = sum(purchase_document_cents(r.get('ก่อน VAT (บาท)')) for r in edited.to_dict('records'))
-                total_vat = sum(purchase_document_cents(r.get('VAT (บาท)')) for r in edited.to_dict('records'))
+                total_vat = sum(purchase_document_vat_cents(r.get('VAT (บาท)')) for r in edited.to_dict('records'))
                 left, middle, right = st.columns(3)
                 left.metric('ยอดก่อน VAT (บาท)', purchase_report_money(total_base))
                 middle.metric('VAT (บาท)', purchase_report_money(total_vat))
@@ -7951,15 +7966,36 @@ def purchase_document_storage(method, path, data=None, mime=None):
                             headers=headers, data=data, timeout=25)
 
 
+def purchase_document_attachment_mime(filename, contents):
+    extension = filename.rsplit('.', 1)[-1].lower()
+    mime = PURCHASE_DOCUMENT_FILE_MIMES.get(extension)
+    if not mime or not 0 < len(contents) <= 10485760 or not 1 <= len(filename) <= 250:
+        raise ValueError('ชนิด/ขนาด/ชื่อไฟล์ไม่ถูกต้อง')
+    if mime.startswith('image/'):
+        from PIL import Image
+        try:
+            with Image.open(io.BytesIO(contents)) as picture:
+                actual_mime = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp'}.get(picture.format)
+                picture.verify()
+                if actual_mime != mime:
+                    raise ValueError('ชนิดรูปไม่ตรงกับนามสกุลไฟล์ กรุณาใช้ JPG, PNG หรือ WEBP ให้ตรงกับไฟล์จริง')
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise ValueError('เปิดรูปไม่สำเร็จ กรุณาเลือกไฟล์รูป JPG, PNG หรือ WEBP ที่สมบูรณ์และนามสกุลตรงกับชนิดรูป') from exc
+    return mime
+
+
 def render_purchase_document_files(detail):
     d = detail['document']
     for f in detail['files']:
         st.write(f['filename'])
-        if st.button('เตรียมดาวน์โหลดไฟล์', key='purchase_doc_download_'+f['id']):
+        is_image = f['mime_type'].startswith('image/')
+        if st.button('ดูรูป / ดาวน์โหลดไฟล์' if is_image else 'เตรียมดาวน์โหลดไฟล์', key='purchase_doc_download_'+f['id']):
             try:
                 response = purchase_document_storage('GET', f['object_path'])
                 if response.status_code != 200 or hashlib.sha256(response.content).hexdigest() != f['sha256']:
                     raise ValueError('อ่านไฟล์ไม่สำเร็จหรือข้อมูลไฟล์ไม่ตรงกับที่บันทึก')
+                if is_image:
+                    st.image(response.content, caption=f['filename'], use_container_width=True)
                 st.download_button('ดาวน์โหลด '+f['filename'], data=response.content, file_name=f['filename'], mime=f['mime_type'], key='purchase_doc_download_data_'+f['id'])
             except (ValueError, requests.RequestException) as exc:
                 st.error(str(exc))
@@ -7972,16 +8008,14 @@ def render_purchase_document_files(detail):
     if upload and upload['id'] != d['id']:
         st.info('มีไฟล์รอตรวจผลอยู่กับเอกสารอื่น กรุณากลับไปเปิดเอกสารเดิมก่อน')
         return
-    file = st.file_uploader('แนบรายการต้นฉบับ Excel/PDF (ไม่เกิน 10 MB/ไฟล์, 5 ไฟล์/เอกสาร)', type=['pdf', 'xlsx', 'xls'], key='purchase_doc_file_'+d['id'])
+    file = st.file_uploader(PURCHASE_DOCUMENT_FILE_LABEL, type=list(PURCHASE_DOCUMENT_FILE_MIMES), key='purchase_doc_file_'+d['id'])
     if st.button('อัปโหลด/ตรวจผลไฟล์เดิม' if upload else 'บันทึกไฟล์แนบ', key='purchase_doc_upload_'+d['id'], disabled=not file and not upload):
         try:
             if not upload:
                 name = file.name.replace('\\', '/').split('/')[-1]
                 contents = file.getvalue()
                 extension = name.rsplit('.', 1)[-1].lower()
-                mime = {'pdf':'application/pdf', 'xls':'application/vnd.ms-excel', 'xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}.get(extension)
-                if not mime or not 0 < len(contents) <= 10485760 or len(name) > 250:
-                    raise ValueError('ชนิด/ขนาด/ชื่อไฟล์ไม่ถูกต้อง')
+                mime = purchase_document_attachment_mime(name, contents)
                 if len(detail['files']) >= 5:
                     raise ValueError('แนบได้ไม่เกิน 5 ไฟล์ต่อเอกสาร')
                 digest = hashlib.sha256(contents).hexdigest()
@@ -8233,7 +8267,7 @@ def render_purchase_cost_module():
             purchase_login = st.form_submit_button("🔐 เข้าสู่โมดูลจัดซื้อ", type="primary", use_container_width=True)
         if purchase_login:
             import hmac
-            if hmac.compare_digest(purchase_password, configured_password):
+            if hmac.compare_digest(purchase_password.encode("utf-8"), configured_password.encode("utf-8")):
                 st.session_state.purchase_authenticated = True
                 st.rerun()
             else:
