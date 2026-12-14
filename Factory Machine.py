@@ -3609,7 +3609,7 @@ def special_admin_password_matches(password_attempt):
 
 def lock_special_admin_settings():
     for key in ("_tpc_special_settings_grant", "tpc_timing_editor_grant", "_tpc_calendar_grant",
-                "_tpc_calendar_draft", "plan_number_correction_preview"):
+                "_tpc_calendar_draft", "plan_number_correction_preview", "purchase_legacy_archive_open"):
         st.session_state.pop(key, None)
 
 
@@ -7059,6 +7059,8 @@ def save_purchase_cost(payload):
     return ok, error
 
 def cancel_purchase_cost(item_id, reason):
+    if not special_admin_settings_unlocked():
+        return False, 'กรุณาปลดล็อกตั้งค่าและเครื่องมือผู้ดูแลก่อนยกเลิกรายการในประวัติ'
     params = {"id": f"eq.{safe_int(item_id)}"}
     payload = {
         "status": "ยกเลิก",
@@ -8380,6 +8382,9 @@ def render_purchase_document_report(category='', title='ภาพรวมเอ
 
 
 def render_purchase_legacy_records(category=''):
+    if not special_admin_settings_unlocked():
+        st.info('ประวัติจัดซื้อเก่าเปิดได้ในตั้งค่าและเครื่องมือผู้ดูแลที่ปลดล็อกแล้ว')
+        return
     st.info('ข้อมูลเดิมยังไม่จำแนก PR/PO และไม่ทราบฐาน VAT จึงไม่บวกรวมในรายงานเอกสารใหม่ ข้อมูลเดิมยังอยู่ในรายงานต้นทุนรวมเดิม')
     costs, error = fetch_purchase_costs()
     if error:
@@ -8392,7 +8397,7 @@ def render_purchase_legacy_records(category=''):
     if costs.empty:
         st.info('ไม่มีข้อมูลเดิม')
         return
-    keyword = st.text_input('ค้นหาข้อมูลเดิม: เอกสาร / แผน / รายการ', key='purchase_legacy_keyword')
+    keyword = st.text_input('ค้นหาประวัติจัดซื้อเก่า: เอกสาร / แผน / รายการ', key='purchase_legacy_keyword')
     if keyword:
         mask = pd.Series(False, index=costs.index)
         for col in ('document_no', 'plan_code', 'item_name', 'supplier'):
@@ -8418,19 +8423,31 @@ def render_purchase_legacy_records(category=''):
                     st.error('กรุณาระบุเหตุผลและติ๊กยืนยัน')
 
 
+@st.fragment
+def render_purchase_legacy_archive():
+    if not special_admin_settings_unlocked():
+        st.info('กรุณาปลดล็อกตั้งค่าและเครื่องมือผู้ดูแลเพื่อเปิดประวัติจัดซื้อเก่า')
+        return
+    st.markdown('### 🗂️ ประวัติจัดซื้อเก่า')
+    st.caption('ตรวจย้อนหลังรายการจากฟอร์มเดิม ข้อมูลยังคงใช้ในรายงานต้นทุนรวมตามเดิม')
+    if st.checkbox('เปิดตารางประวัติจัดซื้อเก่า', key='purchase_legacy_archive_open'):
+        render_purchase_legacy_records()
+
+
 def render_purchase_document_workspace():
     purchase_document_guard()
     if render_purchase_document_pending():
         return
-    section = st.radio('งานเอกสารจัดซื้อ', ['ภาพรวม / ค้นหา', 'บันทึก PR/PO', 'ข้อมูลเดิม (รายรายการ)'], horizontal=True, key='purchase_document_workspace')
+    options = ['ภาพรวม / ค้นหา', 'บันทึก PR/PO']
+    if st.session_state.get('purchase_document_workspace') not in options:
+        st.session_state['purchase_document_workspace'] = options[0]
+    section = st.radio('งานเอกสารจัดซื้อ', options, horizontal=True, key='purchase_document_workspace')
     if section == 'บันทึก PR/PO':
         notice = st.session_state.pop('_tpc_purchase_doc_notice', None)
         if notice:
             st.success(notice)
             st.caption('ไปที่ภาพรวม / ค้นหา เพื่อแนบรายการต้นฉบับกับเอกสารที่บันทึก')
         render_purchase_document_entry()
-    elif section == 'ข้อมูลเดิม (รายรายการ)':
-        render_purchase_legacy_records()
     else:
         render_purchase_document_report()
 
@@ -8463,7 +8480,7 @@ def render_purchase_cost_module():
 
     top_left, top_right = st.columns([5, 1])
     with top_left:
-        st.success("เข้าสู่โมดูลจัดซื้อแล้ว — ราคาจะแสดงเฉพาะภายในโมดูลนี้")
+        st.success("เข้าสู่โมดูลจัดซื้อแล้ว")
     with top_right:
         if st.button("🚪 ออกจากโมดูล", use_container_width=True, key="purchase_logout"):
             st.session_state.purchase_authenticated = False
@@ -8478,8 +8495,6 @@ def render_purchase_cost_module():
     if purchase_section in PURCHASE_REPORT_KINDS:
         kind = PURCHASE_REPORT_KINDS[purchase_section]
         render_purchase_document_report({"parts": "Part มาตรฐาน", "materials": "วัตถุดิบ", "external": "งานจ้าง Maker"}[kind], PURCHASE_REPORT_TITLES[kind])
-        if st.checkbox("ดูข้อมูลเดิม (ยังไม่จำแนก PR/PO)", key="purchase_report_legacy_"+kind):
-            render_purchase_legacy_records({"parts": "Part มาตรฐาน", "materials": "วัตถุดิบ", "external": "งานจ้าง Maker"}[kind])
         return
 
     render_purchase_document_workspace()
@@ -16681,6 +16696,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 render_work_calendar_admin(df_db)
                 with st.expander("🛠️ ติดตั้ง / อัปเดตเครื่องมือระบบ", expanded=False):
                     render_flow_installation_downloads("dashboard_settings")
+                render_purchase_legacy_archive()
             if dashboard_tool == "routing":
                 render_flow_center(df_db, admin=True)
 
