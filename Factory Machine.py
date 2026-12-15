@@ -7840,6 +7840,25 @@ def purchase_document_grid_rows(seed, edits):
     return rows
 
 
+
+def purchase_document_switch_cost_grid_mode(version, epoch, free_text):
+    # Widget callbacks run before the fragment rerenders: snapshot the latest table
+    # delta before replacing the column editor or any other draft field is drawn.
+    state = st.session_state.get('_tpc_purchase_doc_cost_grid')
+    if (not st.session_state.get('purchase_authenticated')
+            or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'
+            or not state or state['version'] != version or state['epoch'] != epoch
+            or version != st.session_state.get('_tpc_purchase_doc_form_version', 0)
+            or st.session_state.get('purchase_section_v1') != 'ต้นทุนแผนงาน'
+            or st.session_state.get('purchase_document_workspace') != 'บันทึก PR/PO'
+            or st.session_state.get('_tpc_purchase_doc_pending')
+            or st.session_state.get('_tpc_purchase_doc_attachment_batch')):
+        return
+    key = f"purchase_doc_cost_grid_v263_{version}_{epoch}"
+    rows = purchase_document_grid_rows(state['seed'], st.session_state.get(key, {}))
+    state.update(seed=rows, free_text=free_text, picker_override=not free_text, epoch=epoch+1)
+
+
 def render_purchase_document_cost_grid(version):
     columns = ('แผนงาน', 'ประเภทต้นทุน', 'ก่อน VAT (บาท)', 'VAT (%)')
     state = st.session_state.get('_tpc_purchase_doc_cost_grid')
@@ -7848,23 +7867,48 @@ def render_purchase_document_cost_grid(version):
             {'แผนงาน':'', 'ประเภทต้นทุน':'Material', 'ก่อน VAT (บาท)':'0.00', 'VAT (%)':''}]}
         st.session_state['_tpc_purchase_doc_cost_grid'] = state
     key = f"purchase_doc_cost_grid_v263_{version}_{state['epoch']}"
-    edited_rows = purchase_document_grid_rows(state['seed'], st.session_state.get(key, {}))
-    free_text = any(r.get('ประเภทต้นทุน') == 'ค่าใช้จ่ายอื่น' for r in edited_rows)
-    if state['free_text'] and any(not isinstance(r.get('ประเภทต้นทุน'),str) or not r['ประเภทต้นทุน'].strip() for r in edited_rows):
-        free_text = True
+    edits = st.session_state.get(key, {})
+    edited_rows = purchase_document_grid_rows(state['seed'], edits)
+    if state.get('picker_override'):
+        # Observe the last rendered choices, not just the original seed: choosing
+        # Other -> Material -> Other can return to the seed value with no delta.
+        observed = state.get('picker_observed', {})
+        previous_types = observed.get('types', {}) if observed.get('epoch') == state['epoch'] else {}
+        current_types = {str(i): row.get('ประเภทต้นทุน') for i, row in enumerate(state['seed'])}
+        for position, values in (edits.get('edited_rows') or {}).items():
+            position = str(position)
+            if position in current_types and 'ประเภทต้นทุน' in values:
+                current_types[position] = values['ประเภทต้นทุน']
+        for position in edits.get('deleted_rows') or []:
+            current_types.pop(str(position), None)
+        for i, row in enumerate(edits.get('added_rows') or []):
+            current_types['added_'+str(i)] = row.get('ประเภทต้นทุน')
+        seed_types = {str(i): row.get('ประเภทต้นทุน') for i, row in enumerate(state['seed'])}
+        free_text = any(value == 'ค่าใช้จ่ายอื่น' and previous_types.get(position, seed_types.get(position)) != value
+            for position, value in current_types.items())
+        state['picker_observed'] = {'epoch': state['epoch'], 'types': current_types}
+    else:
+        free_text = any(r.get('ประเภทต้นทุน') == 'ค่าใช้จ่ายอื่น' for r in edited_rows)
+        if state['free_text'] and any(not isinstance(r.get('ประเภทต้นทุน'),str) or not r['ประเภทต้นทุน'].strip() for r in edited_rows):
+            free_text = True
     if free_text != state['free_text']:
         # Snapshot all edits before changing the column widget. This preserves values,
         # additions and deletions while switching from the picker to in-cell text.
-        state.update(seed=edited_rows, free_text=free_text, epoch=state['epoch']+1)
+        state.update(seed=edited_rows, free_text=free_text, picker_override=False, epoch=state['epoch']+1)
         key = f"purchase_doc_cost_grid_v263_{version}_{state['epoch']}"
     known = [purchase_cost_type_label(k) for k in PURCHASE_DOCUMENT_TYPES]
     custom = sorted({r['ประเภทต้นทุน'] for r in edited_rows
         if isinstance(r.get('ประเภทต้นทุน'),str) and r['ประเภทต้นทุน'].strip() and r['ประเภทต้นทุน'] not in known})
     if state['free_text']:
-        st.caption('พิมพ์ชื่อค่าใช้จ่ายแทนคำว่า ค่าใช้จ่ายอื่น ในช่องประเภทต้นทุนเดิมได้เลย เช่น ค่าสอบเทียบ หรือ ค่าเช่าเครน')
+        st.caption('พิมพ์ชื่อค่าใช้จ่ายในช่องประเภทต้นทุนเดิมได้เลย หากต้องการเลือก Material, Standard Part หรือประเภทอื่น ให้กดปุ่มด้านล่าง')
+        st.button('↩ กลับไปเลือกประเภทต้นทุน', key=f'purchase_doc_cost_picker_{version}',
+            on_click=purchase_document_switch_cost_grid_mode, args=(version, state['epoch'], False))
         type_column = st.column_config.TextColumn('ประเภทต้นทุน', max_chars=250, required=False)
     else:
         st.caption('เลือกประเภทต้นทุนจากรายการ หากต้องการพิมพ์ชื่อเอง ให้เลือก ค่าใช้จ่ายอื่น แล้วพิมพ์แทนในช่องเดียวกัน')
+        if state.get('picker_override') and any(r.get('ประเภทต้นทุน') == 'ค่าใช้จ่ายอื่น' for r in edited_rows):
+            st.button('✏️ พิมพ์ชื่อค่าใช้จ่ายเอง', key=f'purchase_doc_cost_text_{version}',
+                on_click=purchase_document_switch_cost_grid_mode, args=(version, state['epoch'], True))
         type_column = st.column_config.SelectboxColumn('ประเภทต้นทุน', options=known+custom, required=True)
     return st.data_editor(pd.DataFrame(state['seed'],columns=columns), num_rows='dynamic', hide_index=True,
         use_container_width=True, key=key, column_config={
