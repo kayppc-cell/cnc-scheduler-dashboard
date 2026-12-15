@@ -8549,23 +8549,6 @@ def render_purchase_document_report(category='', title='ภาพรวมเอ
     if right.button('หน้าถัดไป', disabled=offset+200>=report['count'], key=prefix+'_next'):
         st.session_state[prefix+'_offset'] = offset+200
         st.rerun()
-    full = report if offset==0 and len(report['rows'])==report['count'] else st.session_state.get(prefix+'_print')
-    if full and (full.get('revision') != report['revision'] or full.get('count') != report['count']):
-        st.session_state.pop(prefix+'_print', None)
-        full = None
-    if full and len(full['groups'])==full['group_count']:
-        render_purchase_document_print(full, title)
-    elif report['count'] <= 5000 and report['group_count'] <= 5000:
-        if st.button('เตรียมพิมพ์ทุกหน้าตามตัวกรอง', key=prefix+'_prepare'):
-            try:
-                full = purchase_document_command('report', {**filters, 'offset': 0, 'limit': 5000})
-                build_purchase_document_print(full, title)
-                st.session_state[prefix+'_print'] = full
-                st.rerun()
-            except (ValueError, requests.RequestException) as exc:
-                st.error(str(exc))
-    else:
-        st.info('กรุณากรองให้เหลือไม่เกิน 5,000 แถวก่อนพิมพ์')
     docs = {r['document_id']: r for r in report['rows']}
     selected = st.session_state.get('_tpc_purchase_doc_selected')
     if docs:
@@ -8573,6 +8556,29 @@ def render_purchase_document_report(category='', title='ภาพรวมเอ
             index=list(docs).index(selected) if selected in docs else 0,
             format_func=lambda k: docs[k]['doc_type']+' '+docs[k]['document_no']+' | '+datetime.strptime(docs[k]['document_date'], '%Y-%m-%d').strftime('%d/%m/%Y'), key=prefix+'_detail')
         render_purchase_document_detail(chosen)
+
+    # Keep the print controls AFTER the selected document and its attachment tools.
+    st.divider()
+    with st.container(border=True):
+        st.markdown('#### พิมพ์ / บันทึก PDF')
+        st.caption('พิมพ์ข้อมูลครบทุกหน้าตามตัวกรองที่เลือกด้านบน')
+        full = report if offset==0 and len(report['rows'])==report['count'] else st.session_state.get(prefix+'_print')
+        if full and (full.get('revision') != report['revision'] or full.get('count') != report['count']):
+            st.session_state.pop(prefix+'_print', None)
+            full = None
+        if full and len(full['groups'])==full['group_count']:
+            render_purchase_document_print(full, title)
+        elif report['count'] <= 5000 and report['group_count'] <= 5000:
+            if st.button('เตรียมพิมพ์ทุกหน้าตามตัวกรอง', key=prefix+'_prepare'):
+                try:
+                    full = purchase_document_command('report', {**filters, 'offset': 0, 'limit': 5000})
+                    build_purchase_document_print(full, title)
+                    st.session_state[prefix+'_print'] = full
+                    st.rerun()
+                except (ValueError, requests.RequestException) as exc:
+                    st.error(str(exc))
+        else:
+            st.info('กรุณากรองให้เหลือไม่เกิน 5,000 แถวก่อนพิมพ์')
 
 
 def render_purchase_legacy_records(category=''):
