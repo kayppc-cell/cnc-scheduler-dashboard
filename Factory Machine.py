@@ -1098,9 +1098,12 @@ def production_not_before(row):
     return None
 
 def production_waiting_anchor(row, machine_available, now):
-    """Queue timestamps order urgent jobs; they must not delay a free machine."""
+    """Managed queue timestamps order jobs; explicit release times are applied separately."""
+    metadata = production_schedule_metadata(row)
+    managed = (metadata.get("schedule_mode") == "auto"
+               or first_valid_datetime(metadata.get("planned_not_before")) is not None)
     if ("รอคิว" in safe_str(row.get("สถานะงาน", row.get("status")), "")
-            and "งานด่วน" in safe_str(row.get("ประเภทงาน", row.get("job_type")), "")):
+            and (managed or "งานด่วน" in safe_str(row.get("ประเภทงาน", row.get("job_type")), ""))):
         return max(now, machine_available) if machine_available is not None else now
     anchor = machine_available if machine_available is not None else first_valid_datetime(row.get("วัน-เวลาขึ้นงาน"))
     if "รอคิว" in safe_str(row.get("สถานะงาน", row.get("status")), "") and anchor is not None:
