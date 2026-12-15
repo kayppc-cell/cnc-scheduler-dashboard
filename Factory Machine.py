@@ -1093,6 +1093,13 @@ def production_not_before(row):
         return requested
     return None
 
+def production_waiting_anchor(row, machine_available, now):
+    """Queue timestamps order urgent jobs; they must not delay a free machine."""
+    if ("รอคิว" in safe_str(row.get("สถานะงาน", row.get("status")), "")
+            and "งานด่วน" in safe_str(row.get("ประเภทงาน", row.get("job_type")), "")):
+        return max(now, machine_available) if machine_available is not None else now
+    return machine_available if machine_available is not None else first_valid_datetime(row.get("วัน-เวลาขึ้นงาน"))
+
 def calculate_machine_chain_legacy(source_df, active_only=True, preserve_input_order=False, as_of=None):
     """คำนวณลูกโซ่ Production จากกฎกลางชุดเดียวของทั้งระบบ
 
@@ -1164,15 +1171,14 @@ def calculate_machine_chain_legacy(source_df, active_only=True, preserve_input_o
         elif is_live and ready_start is not None and not pd.isna(ready_start):
             # fallback สำหรับข้อมูลเก่าที่สถานะเริ่มแล้วแต่ actual_start หายเท่านั้น
             start_dt = get_next_valid_work_time(ready_start)
-        elif machine_name in machine_available and machine_available[machine_name] is not None:
-            start_dt = get_next_valid_work_time(machine_available[machine_name])
-        elif ready_start is not None and not pd.isna(ready_start) and ready_start.year >= 2020:
-            start_dt = get_next_valid_work_time(ready_start)
         else:
-            chain_starts.append(None)
-            chain_finishes.append(None)
-            machine_available.setdefault(machine_name, None)
-            continue
+            anchor = production_waiting_anchor(row, machine_available.get(machine_name), now_dt)
+            if anchor is None or pd.isna(anchor) or anchor.year < 2020:
+                chain_starts.append(None)
+                chain_finishes.append(None)
+                machine_available.setdefault(machine_name, None)
+                continue
+            start_dt = get_next_valid_work_time(anchor)
 
         if effective_at and "รอคิว" in status_value:
             start_dt = get_next_valid_work_time(max(start_dt, effective_at))
@@ -1449,8 +1455,7 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
             window = calculate_machine_chain_legacy(pd.DataFrame([row]), active_only=True, as_of=now).iloc[0]
             start, finish = first_valid_datetime(window["_chain_start"]), first_valid_datetime(window["_chain_finish"])
         else:
-            ready = first_valid_datetime(row.get("วัน-เวลาขึ้นงาน"))
-            start = machine_available.get(machine) or ready or now
+            start = production_waiting_anchor(row, machine_available.get(machine), now) or now
             previous = predecessors[key]
             if previous:
                 start = max(start, available[previous])
