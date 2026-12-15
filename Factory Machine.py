@@ -8464,7 +8464,11 @@ def render_purchase_document_delete_selector(report, prefix):
     frame = pd.DataFrame([{'ลบ':False, 'ประเภท':active[k]['doc_type'], 'เลขที่เอกสาร':active[k]['document_no'],
         'วันที่':datetime.strptime(active[k]['document_date'], '%Y-%m-%d').strftime('%d/%m/%Y'),
         'แผนงานที่แสดงในหน้านี้':', '.join(sorted(plans[k]))} for k in ids])
-    edited = st.data_editor(frame, hide_index=True, use_container_width=True, num_rows='fixed', key=key,
+    # Reserve the editor's own height even if it starts outside the viewport.
+    # Keep long result sets scrollable inside the table without hiding the action below it.
+    editor_height = min(360, max(120, (len(frame)+1)*36+8))
+    edited = st.data_editor(frame, height=editor_height, row_height=36,
+        hide_index=True, use_container_width=True, num_rows='fixed', key=key,
         disabled=['ประเภท','เลขที่เอกสาร','วันที่','แผนงานที่แสดงในหน้านี้'],
         column_config={'ลบ':st.column_config.CheckboxColumn('เลือกเพื่อลบ',default=False)})
     chosen = [ids[i] for i, r in enumerate(edited.to_dict('records')) if r.get('ลบ') is True]
@@ -8528,6 +8532,9 @@ def render_purchase_document_report(category='', title='ภาพรวมเอ
     a.metric('PR ขอซื้อรวม', purchase_report_money(report['totals']['pr_base'])+' บาท')
     b.metric('PO VAT', purchase_report_money(report['totals']['po_vat'])+' บาท')
     c.metric('PO รวม VAT', purchase_report_money(report['totals']['po_total'])+' บาท')
+    if not category:
+        with st.container(border=True):
+            render_purchase_document_delete_selector(report, prefix)
     st.dataframe(pd.DataFrame(purchase_document_group_rows(report)), hide_index=True, use_container_width=True)
     st.caption('PR แสดงยอดขอซื้อก่อน VAT | PO แยกยอดก่อน VAT ภาษี และรวม VAT | ไม่แสดงยอดรับ/ใช้จริงในรายงานสรุปนี้'
         if compact else 'ทุกยอดแยกก่อน VAT, VAT และรวม VAT ในตาราง | PO คงเหลือคิดรายแผน/ประเภท ไม่หักกลบกับยอดเกินของแถวอื่น')
@@ -8559,8 +8566,6 @@ def render_purchase_document_report(category='', title='ภาพรวมเอ
                 st.error(str(exc))
     else:
         st.info('กรุณากรองให้เหลือไม่เกิน 5,000 แถวก่อนพิมพ์')
-    if not category:
-        render_purchase_document_delete_selector(report, prefix)
     docs = {r['document_id']: r for r in report['rows']}
     selected = st.session_state.get('_tpc_purchase_doc_selected')
     if docs:
