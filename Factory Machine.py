@@ -572,11 +572,15 @@ def get_next_valid_work_time(dt: datetime) -> datetime:
     return dt
 
 def add_work_time_with_shift(start_dt: datetime, duration_hours: float):
+    import math
+    duration_hours = float(duration_hours)
+    if not math.isfinite(duration_hours) or not 0 <= duration_hours <= 10000000 / 60:
+        raise ValueError("ระยะเวลางานต้องเป็นจำนวนจำกัดตั้งแต่ 0 ถึง 10,000,000 นาที")
     segments = []
     remaining_hours = duration_hours
     current_dt = get_next_valid_work_time(start_dt)
 
-    while remaining_hours > 0.0001:
+    while remaining_hours > 0:
         current_dt = get_next_valid_work_time(current_dt)
         windows = get_day_working_windows(current_dt.date())
         
@@ -1098,7 +1102,30 @@ def production_waiting_anchor(row, machine_available, now):
     if ("รอคิว" in safe_str(row.get("สถานะงาน", row.get("status")), "")
             and "งานด่วน" in safe_str(row.get("ประเภทงาน", row.get("job_type")), "")):
         return max(now, machine_available) if machine_available is not None else now
-    return machine_available if machine_available is not None else first_valid_datetime(row.get("วัน-เวลาขึ้นงาน"))
+    anchor = machine_available if machine_available is not None else first_valid_datetime(row.get("วัน-เวลาขึ้นงาน"))
+    if "รอคิว" in safe_str(row.get("สถานะงาน", row.get("status")), "") and anchor is not None:
+        return max(now, anchor)
+    return anchor
+
+def production_waiting_minutes(row, now):
+    """Resume stopped work from its recorded pause, without scheduling its completed work again."""
+    minutes = get_planned_minutes(row)
+    if "รอคิว" not in safe_str(row.get("สถานะงาน", row.get("status")), ""):
+        return minutes
+    started = first_valid_datetime(row.get("เริ่มจริง", row.get("actual_start")))
+    if started is None:
+        return minutes
+    metadata = production_schedule_metadata(row)
+    steps = metadata.get("steps")
+    current = {}
+    if isinstance(steps, list) and steps:
+        index = max(0, min(safe_int(metadata.get("current_index"), 0), len(steps)-1))
+        current = steps[index] if isinstance(steps[index], dict) else {}
+    stopped = first_valid_datetime(row.get("เริ่มพักจริง"), row.get("hold_started_at"), current.get("pending_pause_started_at"))
+    if stopped is None or not started <= stopped <= now:
+        return minutes
+    paused = max(0.0, safe_float(row.get("เวลาพักสะสม (วินาที)", row.get("paused_seconds")), 0.0))
+    return max(0.0, minutes-get_net_actual_work_seconds(started, stopped, paused)/60.0)
 
 def calculate_machine_chain_legacy(source_df, active_only=True, preserve_input_order=False, as_of=None):
     """คำนวณลูกโซ่ Production จากกฎกลางชุดเดียวของทั้งระบบ
@@ -1186,13 +1213,16 @@ def calculate_machine_chain_legacy(source_df, active_only=True, preserve_input_o
             not_before = production_not_before(row)
             if not_before is not None:
                 start_dt = get_next_valid_work_time(max(start_dt, not_before))
-        _, finish_dt = add_work_time_with_shift(start_dt, get_planned_minutes(row) / 60.0)
-        if effective_at and is_live and actual_start is not None and not pd.isna(actual_start):
+        duration_minutes = get_planned_minutes(row) if is_live else production_waiting_minutes(row, now_dt)
+        _, finish_dt = add_work_time_with_shift(start_dt, duration_minutes / 60.0)
+        if is_live and actual_start is not None and not pd.isna(actual_start):
             paused = max(0.0, safe_float(row.get("เวลาพักสะสม (วินาที)"), 0.0))
             hold = first_valid_datetime(row.get("เริ่มพักจริง"), row.get("hold_started_at"))
             if hold is not None:
                 paused += get_work_seconds_between(max(hold, actual_start), now_dt)
             remaining = max(0.0, get_planned_minutes(row) * 60 - get_net_actual_work_seconds(actual_start, now_dt, paused))
+            # Closed pauses remain part of the planned finish even when no calendar change exists.
+            _, finish_dt = add_work_time_with_shift(start_dt, get_planned_minutes(row) / 60.0 + paused / 3600.0)
             if remaining > 0:
                 _, finish_dt = add_work_time_with_shift(max(now_dt, start_dt), remaining / 3600)
         # แยก "เวลาจบตามแผนของแถว" ออกจาก "เวลาที่เครื่องพร้อมรับคิวถัดไป"
@@ -1390,7 +1420,8 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
     jobs = pd.concat([base, scope], ignore_index=True)
     job_records = jobs.to_dict("records")
     if not any(flow_previous_job_id(row) for row in job_records):
-        return calculate_machine_chain_legacy(source_df, active_only, preserve_input_order, as_of)
+        result = calculate_machine_chain_legacy(jobs, active_only, preserve_input_order, as_of)
+        return result[result["_flow_return"]].drop(columns=["_flow_return", "_flow_input"], errors="ignore").reset_index(drop=True)
     now = as_of or get_bangkok_now().replace(tzinfo=None)
     active_mask = jobs["สถานะงาน"].astype(str).str.contains("กำลังผลิต|รอคิว|พักงาน|รอวัสดุ", regex=True, na=False)
     active = jobs[active_mask].copy()
@@ -1466,7 +1497,7 @@ def calculate_production_chain(source_df, active_only=True, preserve_input_order
             if effective:
                 start = max(start, datetime.combine(effective, dtime()))
             start = get_next_valid_work_time(start)
-            _, finish = add_work_time_with_shift(start, get_planned_minutes(row)/60)
+            _, finish = add_work_time_with_shift(start, production_waiting_minutes(row, now)/60)
         row["_chain_start"], row["_chain_finish"] = start, finish
         row["Process"] = flow_process_label(row, label_completion)
         done[key] = row
@@ -11177,6 +11208,7 @@ def calculate_operator_person_chain(rows, person, now, position_field="operator_
                 anchor = max(anchor, requested)
             if effective_at is not None:
                 anchor = max(anchor, effective_at)
+            anchor = max(anchor, now)
             # คิวที่พักจะไม่นับช่วงรอ Resume เป็นเวลาทำงาน
             if started is not None and hold is not None and row.get("status") == "🟨 พักงาน":
                 anchor = max(anchor, hold)
