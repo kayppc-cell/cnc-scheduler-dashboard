@@ -8892,7 +8892,7 @@ def render_purchase_cost_module():
             st.rerun()
 
     purchase_section = st.radio(
-        "เลือกส่วนงานจัดซื้อ", ["ต้นทุนแผนงาน", "สรุปต้นทุนทั้งหมด", "ค่าใช้จ่ายประจำเดือน", *PURCHASE_REPORT_KINDS], horizontal=True, key="purchase_section_v1")
+        "เลือกส่วนงานจัดซื้อ", ["ต้นทุนแผนงาน", "ค่าใช้จ่ายประจำเดือน", *PURCHASE_REPORT_KINDS, "สรุปต้นทุนทั้งหมด"], horizontal=True, key="purchase_section_v1")
     if purchase_section == "สรุปต้นทุนทั้งหมด":
         render_purchase_document_total_summary()
         return
@@ -12134,6 +12134,157 @@ def external_order_command(action, data=None):
     return result
 
 
+
+class TPCExternalBatchRejected(ValueError):
+    """A batch request explicitly rejected by the database transaction."""
+
+
+def external_batch_access_allowed():
+    return (st.session_state.get('user_role')=='admin'
+        and st.session_state.get('current_view')=='📊 แดชบอร์ดภาพรวมโรงงาน'
+        and st.session_state.get('tpc_dashboard_tool')=='outsource')
+
+
+def external_batch_command(action, data):
+    if not external_batch_access_allowed():
+        raise TPCExternalBatchRejected('กรุณาเปิดโหมดตัดงานจ้างภายนอกด้วยสิทธิ์ Admin')
+    if action not in ('preview','send','status'):
+        raise TPCExternalBatchRejected('คำสั่งส่งจ้างไม่ถูกต้อง')
+    try:
+        headers = flow_api_headers(write=True)
+    except ValueError as exc:
+        raise TPCExternalBatchRejected(str(exc)) from exc
+    response = requests.post(st.secrets['SUPABASE_URL'].rstrip('/')+'/rest/v1/rpc/tpc_external_batch_command',
+        headers=headers,json={'p_action':action,'p_data':data},timeout=25)
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise ValueError('ยังยืนยันผลการส่งจ้างไม่ได้ กรุณาตรวจผลคำขอเดิม') from exc
+    if response.status_code in (400,401,403,404,409,422):
+        if response.status_code==404:
+            raise TPCExternalBatchRejected('กรุณารัน TPC_External_Batch_Send_Setup.sql ก่อนส่งจ้างหลายรายการ')
+        raise TPCExternalBatchRejected(result.get('message','ฐานข้อมูลปฏิเสธการส่งจ้าง') if isinstance(result,dict) else 'ฐานข้อมูลปฏิเสธการส่งจ้าง')
+    if response.status_code!=200 or not isinstance(result,dict) or result.get('ok') is not True or result.get('batch_version')!=1:
+        raise ValueError('ยังยืนยันผลการส่งจ้างไม่ได้ กรุณาตรวจผลคำขอเดิม')
+    return result
+
+
+def external_batch_finish(result, data):
+    if result.get('committed') is not True:
+        return False
+    if result.get('request_key')!=data['request_key']:
+        raise ValueError('รหัสผลบันทึกไม่ตรงกับคำขอ กรุณาตรวจผลชุดเดิม')
+    st.session_state.pop('_external_batch_pending',None)
+    st.session_state.pop('_external_batch_preview',None)
+    st.session_state.pop('external_pending_orders',None)
+    st.session_state['external_send_timing_warnings'] = result.get('timing_warnings') or []
+    st.session_state['dashboard_outsource_sent_receipt'] = (
+        f"{result['drawing_count']} Drawing | {result['process_count']} Process | ผู้รับจ้าง {data['vendor']} • รอรับกลับก่อนส่ง QC")
+    clear_shop_work_caches()
+    return True
+
+
+def submit_external_batch(data):
+    pending = st.session_state.get('_external_batch_pending')
+    if pending and pending['data']!=data:
+        st.error('กรุณาตรวจผลการส่งจ้างชุดเดิมก่อนเริ่มชุดใหม่')
+        return False
+    if not external_batch_access_allowed():
+        st.error('สิทธิ์หรือหน้าทำงานเปลี่ยนแล้ว กรุณาเปิดโหมดตัดงานจ้างภายนอกใหม่')
+        return False
+    st.session_state['_external_batch_pending'] = {'data':data}
+    try:
+        if external_batch_finish(external_batch_command('send',data),data):
+            return True
+        raise ValueError('ยังไม่ยืนยันผลการส่งจ้าง')
+    except TPCExternalBatchRejected as exc:
+        st.session_state.pop('_external_batch_pending',None)
+        st.session_state.pop('_external_batch_preview',None)
+        st.session_state['_external_batch_notice'] = str(exc)
+        clear_shop_work_caches()
+        st.rerun()
+    except (ValueError,requests.RequestException):
+        st.session_state['_external_batch_notice'] = 'ยังยืนยันผลไม่ได้ กรุณาตรวจผลการส่งจ้างชุดเดิมก่อนทำซ้ำ'
+        st.rerun()
+    return False
+
+
+def render_external_batch_pending():
+    pending = st.session_state.get('_external_batch_pending')
+    if not pending:
+        return False
+    data = pending['data']
+    st.warning('มีชุดส่งจ้างที่ยังยืนยันผลไม่ได้ กรุณาตรวจคำขอเดิมก่อนเลือกส่งชุดใหม่')
+    st.write('ผู้รับจ้าง: '+data['vendor']+' | เวลาส่ง: '+data['sent_at'])
+    st.dataframe(pd.DataFrame([{'แผนงาน':r['plan_code'],'Drawing':r['drawing_name']} for r in data['jobs']]).drop_duplicates(),hide_index=True,use_container_width=True)
+    if st.button('ตรวจผลการส่งจ้างชุดเดิม',key='external_batch_check'):
+        try:
+            result = external_batch_command('status',{'request_key':data['request_key']})
+            if external_batch_finish(result,data):
+                st.rerun()
+            st.info('ยังไม่พบผลบันทึก กดส่งคำขอชุดเดิมซ้ำได้ ระบบใช้รหัสเดิมเพื่อป้องกันส่งซ้ำ')
+        except (ValueError,requests.RequestException) as exc:
+            st.error('ยังตรวจผลไม่ได้: '+str(exc))
+    if st.button('ส่งคำขอชุดเดิมอีกครั้ง',key='external_batch_retry'):
+        if submit_external_batch(data):
+            st.rerun()
+    return True
+
+
+def external_batch_set_selection(ids):
+    if not external_batch_access_allowed() or st.session_state.get('_external_batch_pending'):
+        return
+    st.session_state['dashboard_outsource_jobs_select_v268'] = list(ids)
+    st.session_state.pop('_external_batch_preview',None)
+
+
+def render_external_batch_send_form(selected_rows):
+    jobs = [{'job_id':safe_int(r.get('ID')),'plan_code':safe_str(r.get('แผนงาน')),
+        'drawing_name':safe_str(r.get('ชื่อ Drawing.'))} for r in selected_rows]
+    jobs.sort(key=lambda r:r['job_id'])
+    signature = hashlib.sha256(json.dumps(jobs,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    stored = st.session_state.get('_external_batch_preview')
+    if stored and stored['signature']!=signature:
+        st.session_state.pop('_external_batch_preview',None)
+    st.info('เลือกไว้ '+str(len(jobs))+' คิว/Step • ส่งจ้างทุก Process ผลิตที่เหลือของ Drawing ที่เลือก แม้บางเครื่องอยู่นอกตัวกรอง • คง QC ไว้')
+    if st.button('🔎 ตรวจทุกรายการก่อนส่งจ้าง',key='external_batch_preview'):
+        try:
+            preview = external_batch_command('preview',{'jobs':jobs})
+            st.session_state['_external_batch_preview'] = {'signature':signature,'preview':preview}
+        except (ValueError,requests.RequestException) as exc:
+            st.session_state.pop('_external_batch_preview',None)
+            st.error('ตรวจรายการไม่สำเร็จ: '+str(exc))
+    stored = st.session_state.get('_external_batch_preview')
+    if not stored or stored['signature']!=signature:
+        st.caption('กดตรวจทุกรายการก่อน ระบบจะแสดง Drawing และทุกเครื่องที่นำออกจากคิว โดยยังไม่บันทึก')
+        return
+    preview = stored['preview']
+    st.dataframe(pd.DataFrame([{'แผนงาน':r['plan_code'],'Drawing':r['drawing_name'],'จำนวนชิ้น':r['qty'],
+        'Process ที่ส่งจ้าง':r['process_count']} for r in preview['items']]),hide_index=True,use_container_width=True)
+    st.dataframe(pd.DataFrame([{'แผนงาน':item['plan_code'],'Drawing':item['drawing_name'],'ID':r['id'],
+        'ขั้นตอน':r.get('step_name'),'เครื่องจักร':r.get('machine_name'),'สถานะปัจจุบัน':r.get('status')}
+        for item in preview['items'] for r in item['jobs']]),hide_index=True,use_container_width=True)
+    st.caption(f"รวม {preview['drawing_count']} Drawing • {preview['process_count']} Process • {preview['total_qty']} ชิ้น | เลือกหลายคิวใน Drawing เดียวกันจะส่งเพียงครั้งเดียว")
+    st.caption('รายการชุดนี้ใช้ผู้รับจ้างและเวลาส่งเดียวกัน หากต่างกันให้ส่งแยกชุด | รับกลับแต่ละ Drawing ครบจำนวนแล้วจึงเข้าคิว QC ตามเดิม')
+    now = get_bangkok_now().replace(tzinfo=None,second=0,microsecond=0)
+    with st.form('external_batch_send_'+preview['digest']):
+        vendor = st.text_input('ผู้รับจ้าง / บริษัทภายนอก *',max_chars=250)
+        a,b = st.columns(2)
+        day = a.date_input('วันที่ส่งออก',now.date(),format='DD/MM/YYYY')
+        clock = b.time_input('เวลาส่งออก',now.time())
+        note = st.text_area('หมายเหตุ / ขอบเขตงานที่ส่งจ้าง',max_chars=2000)
+        confirm = st.checkbox('ยืนยันส่งจ้าง Drawing ที่ตรวจแล้วทั้งหมด ไม่กลับเข้าคิวผลิตภายใน และรับกลับก่อนส่ง QC')
+        submit = st.form_submit_button(f"🟣 ยืนยันส่งจ้างรายการที่เลือก ({preview['drawing_count']} Drawing)",type='primary',use_container_width=True)
+    if submit:
+        if not vendor.strip() or not confirm:
+            st.warning('กรุณาระบุผู้รับจ้างและติ๊กยืนยันรายการส่งจ้างทั้งชุด')
+            return
+        data = {'request_key':str(uuid.uuid4()),'jobs':jobs,'expected_digest':preview['digest'],
+            'vendor':vendor.strip(),'sent_at':datetime.combine(day,clock).isoformat(),'note':note.strip(),
+            'actor':safe_str(st.session_state.get('username'),'admin')[:100]}
+        if submit_external_batch(data):
+            st.rerun()
+
 def render_external_send_form(selected_row):
     job_id = safe_int(selected_row.get("ID"))
     request = {"job_id": job_id, "plan_code": safe_str(selected_row.get("แผนงาน")),
@@ -12242,6 +12393,9 @@ def render_external_receiving():
 
 def render_outsource_management(df_all):
     """แผงตัดงานออกจากระบบผลิตภายในและเก็บสถิติจ้างภายนอกสำหรับ Admin"""
+    if not external_batch_access_allowed():
+        st.info('กรุณาเปิดโหมดตัดงานจ้างภายนอกด้วยสิทธิ์ Admin')
+        return
     active_statuses = ["🟧 รอคิวผลิต", "🟦 กำลังผลิต", "🟨 พักงาน (รอวัสดุ)"]
     eligible_jobs = df_all[df_all["สถานะงาน"].isin(active_statuses)].copy() if not df_all.empty else pd.DataFrame()
     outsourced_jobs = df_all[
@@ -12256,14 +12410,21 @@ def render_outsource_management(df_all):
         send_tab, receiving_tab, receive_tab = st.tabs(["📤 ส่งจ้างทั้ง Drawing", "📥 รับกลับ → QC", f"📊 สถิติงานจ้างภายนอก ({len(outsourced_jobs)})"])
 
         with send_tab:
+            notice = st.session_state.pop('_external_batch_notice',None)
+            if notice:
+                st.warning(notice)
+            waiting_for_result = render_external_batch_pending()
             sent_receipt = st.session_state.get("dashboard_outsource_sent_receipt")
-            if sent_receipt:
+            if waiting_for_result:
+                pass
+            elif sent_receipt:
                 st.success("บันทึกส่งจ้างภายนอกสำเร็จ: " + sent_receipt)
                 timing_warnings = st.session_state.get("external_send_timing_warnings") or []
                 if timing_warnings:
                     st.warning("บันทึกตามวันที่ส่งจริงแล้ว แต่พบประวัติเดิมที่อยู่หลังวันที่ส่ง "
                                f"{len(timing_warnings)} จุด • เก็บเวลาเดิมไว้ และบันทึกข้อขัดแย้งในประวัติส่งจ้างแล้ว")
                     st.dataframe(pd.DataFrame([{
+                        "แผนงาน": w.get("plan_code", ""), "Drawing": w.get("drawing_name", ""),
                         "ID งาน / Step": w.get("job_id") or w.get("step_id"),
                         "ส่วนข้อมูล": {"job": "งานเครื่อง", "job_step": "ขั้นตอนในเครื่อง", "route_step": "เส้นทางผลิต"}.get(w.get("source"), "ประวัติเดิม"),
                         "ช่องเวลา": {"actual_start": "เริ่มงานจริง", "hold_started_at": "เริ่มพักจริง", "started_at": "เริ่มขั้นตอน", "finished_at": "จบขั้นตอน", "pending_pause_started_at": "พักขั้นตอน"}.get(w.get("field"), "เวลาเดิม"),
@@ -12275,12 +12436,14 @@ def render_outsource_management(df_all):
                     st.session_state.pop("dashboard_outsource_sent_receipt", None)
                     st.session_state.pop("external_send_timing_warnings", None)
                     st.session_state.pop("dashboard_outsource_job_select", None)
+                    st.session_state.pop("dashboard_outsource_jobs_select_v268", None)
+                    st.session_state.pop("_external_batch_preview", None)
                     st.rerun()
             elif eligible_jobs.empty:
                 st.info("ไม่มีคิวงานที่สามารถเลือกส่งจ้างภายนอกได้")
             else:
                 eligible_jobs = render_outsource_quick_filters(
-                    eligible_jobs, "dashboard_outsource_send_filter", "dashboard_outsource_job_select")
+                    eligible_jobs, "dashboard_outsource_send_filter", "dashboard_outsource_jobs_select_v268")
                 if eligible_jobs.empty:
                     st.info("ไม่พบคิวงานตามตัวกรอง ลองเปลี่ยนเงื่อนไขหรือล้างตัวกรอง")
                 else:
@@ -12289,25 +12452,31 @@ def render_outsource_management(df_all):
                     )
                     outsource_options = eligible_jobs["ID"].apply(safe_int).tolist()
                     outsource_rows = {safe_int(row["ID"]): row for _, row in eligible_jobs.iterrows()}
-                    if st.session_state.get("dashboard_outsource_job_select") not in outsource_options:
-                        st.session_state.pop("dashboard_outsource_job_select", None)
-                    selected_outsource_id = st.selectbox(
-                        "เลือกคิว/Step ที่ต้องการส่งจ้าง",
-                        outsource_options,
+                    selection_key = 'dashboard_outsource_jobs_select_v268'
+                    previous = st.session_state.get(selection_key,[])
+                    if not isinstance(previous,list):
+                        st.session_state.pop(selection_key,None)
+                    elif any(value not in outsource_options for value in previous):
+                        st.session_state[selection_key] = [value for value in previous if value in outsource_options]
+                        st.session_state.pop('_external_batch_preview',None)
+                    a,b = st.columns(2)
+                    a.button('☑️ เลือกทั้งหมดตามตัวกรอง',key='external_batch_select_all',disabled=len(outsource_options)>500,
+                        on_click=external_batch_set_selection,args=(outsource_options,))
+                    b.button('ล้างรายการที่เลือก',key='external_batch_clear_all',on_click=external_batch_set_selection,args=([],))
+                    if len(outsource_options)>500:
+                        st.caption('เลือกได้ไม่เกิน 500 คิว/Step และ 200 Drawing ต่อชุด กรุณากรองแผนหรือเครื่องให้แคบลงก่อนเลือกทั้งหมด')
+                    selected_ids = st.multiselect('เลือกคิว/Step ที่ต้องการส่งจ้าง (เลือกได้หลายรายการ)',outsource_options,
                         format_func=lambda job_id: (
                             f"{safe_str(outsource_rows[job_id].get('เลือกเครื่องจักร'), '-')} | "
                             f"แผน {safe_str(outsource_rows[job_id].get('แผนงาน'), '-')} | "
                             f"Drawing {safe_str(outsource_rows[job_id].get('ชื่อ Drawing.'), '-')} | "
-                            f"{safe_str(outsource_rows[job_id].get('สถานะงาน'), '-')}"
-                        ),
-                        index=None, placeholder="เลือกคิว/Step หลังกรองข้อมูล",
-                        key="dashboard_outsource_job_select"
-                    )
-                    if selected_outsource_id is None:
-                        st.info("กรุณาเลือกคิว/Step ที่ต้องการส่งจ้างจากรายการด้านบน")
+                            f"{safe_str(outsource_rows[job_id].get('สถานะงาน'), '-')}"),
+                        placeholder='เลือกได้หลายรายการหลังกรองข้อมูล',max_selections=500,key=selection_key)
+                    if not selected_ids:
+                        st.session_state.pop('_external_batch_preview',None)
+                        st.info('กรุณาเลือกคิว/Step ที่ต้องการส่งจ้างจากรายการด้านบน')
                     else:
-                        selected_row = outsource_rows[selected_outsource_id]
-                        render_external_send_form(selected_row)
+                        render_external_batch_send_form([outsource_rows[job_id] for job_id in selected_ids])
 
         with receiving_tab:
             render_external_receiving()
