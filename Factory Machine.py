@@ -7726,14 +7726,31 @@ def purchase_document_command(action, data):
 def purchase_document_finish(receipt):
     if receipt.get('committed') is not True:
         return False
-    st.session_state.pop('_tpc_purchase_doc_pending', None)
+    pending = st.session_state.pop('_tpc_purchase_doc_pending', None)
+    batch = st.session_state.get('_tpc_purchase_doc_attachment_batch')
+    is_batch = False
+    if batch and pending:
+        if pending['action'] == 'create' and pending['data']['request_key'] == batch['create_key']:
+            batch['id'] = receipt['id']
+            batch['resume'] = True
+            is_batch = True
+        elif pending['action'] == 'attach' and receipt['id'] == batch.get('id'):
+            for item in batch['files']:
+                if item.get('payload', {}).get('request_key') == pending['data']['request_key']:
+                    item['done'] = True
+                    item.pop('contents', None)
+                    batch['resume'] = True
+                    is_batch = True
+                    break
     st.session_state.pop('_tpc_purchase_doc_confirmation', None)
     st.session_state.pop('_tpc_purchase_doc_delete_confirmation', None)
-    st.session_state.pop('_tpc_purchase_doc_upload', None)
+    if pending and pending['action'] == 'attach' and not is_batch:
+        st.session_state.pop('_tpc_purchase_doc_upload', None)
     if receipt.get('deleted_count'):
         st.session_state['_tpc_purchase_doc_delete_restore'] = st.session_state.pop('_tpc_purchase_doc_delete_return_filters', {})
     st.session_state['_tpc_purchase_doc_selected'] = receipt['id']
-    st.session_state['_tpc_purchase_doc_form_version'] = st.session_state.get('_tpc_purchase_doc_form_version', 0) + 1
+    if not (is_batch and pending['action'] == 'attach'):
+        st.session_state['_tpc_purchase_doc_form_version'] = st.session_state.get('_tpc_purchase_doc_form_version', 0) + 1
     st.session_state['_tpc_purchase_doc_notice'] = ('ลบเอกสารแล้ว '+str(receipt['deleted_count'])+' ฉบับ เก็บประวัติไว้ในรายการยกเลิก'
         if receipt.get('deleted_count') else 'บันทึกเอกสารเรียบร้อยแล้ว')
     fetch_purchase_costs.clear()
@@ -7750,6 +7767,12 @@ def submit_purchase_document(action, data):
     try:
         return purchase_document_finish(purchase_document_command(action, data))
     except TPCPurchaseDocumentRejected as exc:
+        batch = st.session_state.get('_tpc_purchase_doc_attachment_batch')
+        if action == 'create' and batch and batch['create_key'] == data['request_key']:
+            st.session_state.pop('_tpc_purchase_doc_attachment_batch', None)
+        if action == 'attach' and batch and batch.get('id') == data.get('id'):
+            batch['error'] = str(exc)
+            batch['resume'] = False
         st.session_state.pop('_tpc_purchase_doc_pending', None)
         st.session_state.pop('_tpc_purchase_doc_confirmation', None)
         st.session_state.pop('_tpc_purchase_doc_delete_confirmation', None)
@@ -7896,8 +7919,19 @@ def render_purchase_document_confirmation(token):
         'VAT (%)': purchase_document_vat_rate_label(r.get('vat_rate')), 'ก่อน VAT': purchase_report_money(r['base_cents']), 'VAT': purchase_report_money(r['vat_cents']),
         'รวม VAT': purchase_report_money(r['base_cents'] + r['vat_cents'])} for r in data['allocations']]), hide_index=True)
     st.write(f"ก่อน VAT {purchase_report_money(data['base_cents'])} + VAT {purchase_report_money(data['vat_cents'])} = {purchase_report_money(data['base_cents'] + data['vat_cents'])} บาท")
+    files = state.get('files', [])
+    if files:
+        st.write('ไฟล์แนบ '+str(len(files))+' ไฟล์')
+        for item in files:
+            st.write('📎 '+item['filename'])
+    else:
+        st.caption('ยังไม่แนบไฟล์ สามารถแนบเพิ่มในภาพรวม / ค้นหาได้ภายหลัง')
     left, right = st.columns(2)
     if left.button('ยืนยันบันทึกเอกสาร', type='primary', key='purchase_doc_confirm'):
+        if files:
+            st.session_state['_tpc_purchase_doc_attachment_batch'] = {
+                'create_key': data['request_key'], 'id': None, 'doc_type': data['doc_type'],
+                'document_no': data['document_no'], 'files': files, 'resume': False}
         if submit_purchase_document('create', data):
             st.rerun()
     if right.button('กลับไปแก้ไข', key='purchase_doc_back'):
@@ -7938,8 +7972,11 @@ def render_purchase_document_entry():
     if (not st.session_state.get('purchase_authenticated')
             or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'):
         return
+    if st.session_state.get('_tpc_purchase_doc_pending') or st.session_state.get('_tpc_purchase_doc_attachment_batch'):
+        st.info('กรุณาตรวจผลเอกสารและไฟล์แนบเดิมให้เสร็จก่อนเปิดแบบฟอร์มใหม่')
+        return
     st.markdown('### บันทึกตามเอกสาร PR/PO')
-    st.caption('ไม่ต้องคีย์รายการวัสดุทีละชิ้น แนบ Excel/PDF รายการต้นฉบับได้หลังบันทึกเอกสาร')
+    st.caption('ไม่ต้องคีย์รายการวัสดุทีละชิ้น เลือกไฟล์ Excel/PDF/รูปภาพ แล้วบันทึกพร้อมเอกสารได้เลย')
     st.session_state.pop('_tpc_purchase_doc_confirmation', None)
     version = st.session_state.get('_tpc_purchase_doc_form_version', 0)
     doctype = st.radio('ประเภทเอกสาร', ('PR', 'PO'), horizontal=True, key=f'purchase_doc_type_{version}')
@@ -7980,11 +8017,16 @@ def render_purchase_document_entry():
             except ValueError:
                 st.info('กรอกยอดเงินในตารางให้ครบและถูกต้อง เพื่อแสดงยอดรวมอัตโนมัติ')
         note = st.text_area('หมายเหตุ', max_chars=2000, key=f'purchase_doc_note_{version}')
+        st.markdown('#### 📎 ไฟล์แนบรายการต้นฉบับ')
+        st.caption('เลือกไฟล์ก่อนบันทึกได้เลย ไม่บังคับแนบไฟล์ และแนบเพิ่มภายหลังในภาพรวม / ค้นหาได้')
+        files = st.file_uploader(PURCHASE_DOCUMENT_FILE_LABEL, type=list(PURCHASE_DOCUMENT_FILE_MIMES),
+            accept_multiple_files=True, key=f'purchase_doc_entry_files_{version}')
         saved = st.button('บันทึกเอกสาร', type='primary', use_container_width=True, key=f'purchase_doc_save_{version}')
     if saved:
         try:
             if not number.strip():
                 raise ValueError('กรุณากรอกเลขที่เอกสาร')
+            attachments = purchase_document_prepare_attachments(files)
             allocations = purchase_document_allocation_rows(edited)
             base_cents = sum(r['base_cents'] for r in allocations)
             vat_cents = sum(r['vat_cents'] for r in allocations)
@@ -7995,13 +8037,11 @@ def render_purchase_document_entry():
                 'pr_document_id': pr_id, 'pr_number': prs[pr_id]['document_no'] if pr_id else '', 'allocations': allocations, 'note': note,
                 'actor': safe_str(st.session_state.get('username'), 'purchase_manager')[:100]}
             token = str(uuid.uuid4())
-            st.session_state['_tpc_purchase_doc_confirmation'] = {'token': token, 'data': data, 'form_version': version}
+            st.session_state['_tpc_purchase_doc_confirmation'] = {'token': token, 'data': data, 'form_version': version, 'files': attachments}
             render_purchase_document_confirmation(token)
         except ValueError as exc:
             st.error(str(exc))
 
-    render_purchase_document_attachment_placeholder('purchase_doc_entry_attachment',
-        'บันทึก PR/PO และยืนยันเอกสารก่อน จากนั้นไปที่ ภาพรวม / ค้นหา เพื่อเลือกเอกสารและแนบไฟล์ต้นฉบับ')
 
 
 def purchase_document_report_columns(report):
@@ -8096,6 +8136,107 @@ def purchase_document_attachment_mime(filename, contents):
     return mime
 
 
+
+def purchase_document_prepare_attachments(files):
+    """Freeze validated file bytes before confirmation; do not upload until the document commits."""
+    if len(files or []) > 5:
+        raise ValueError('แนบได้ไม่เกิน 5 ไฟล์ต่อเอกสาร')
+    result, hashes = [], set()
+    for file in files or []:
+        name = file.name.replace('\\', '/').split('/')[-1]
+        contents = file.getvalue()
+        mime = purchase_document_attachment_mime(name, contents)
+        digest = hashlib.sha256(contents).hexdigest()
+        if digest in hashes:
+            raise ValueError('เลือกไฟล์เนื้อหาซ้ำกัน กรุณาเอาไฟล์ซ้ำออกก่อนบันทึก')
+        hashes.add(digest)
+        result.append({'filename': name, 'contents': contents, 'mime_type': mime,
+                       'size_bytes': len(contents), 'sha256': digest, 'done': False})
+    return result
+
+
+def purchase_document_run_attachment_batch():
+    purchase_document_guard()
+    batch = st.session_state.get('_tpc_purchase_doc_attachment_batch')
+    if not batch or not batch.get('id') or st.session_state.get('_tpc_purchase_doc_pending'):
+        return False
+    batch['resume'] = False
+    batch.pop('error', None)
+    try:
+        for item in batch['files']:
+            if item['done']:
+                continue
+            detail = purchase_document_command('detail', {'id': batch['id']})
+            document = detail['document']
+            if document['id'] != batch['id'] or document['status'] != 'active':
+                raise ValueError('เอกสารนี้ไม่อยู่ในสถานะใช้งาน จึงแนบไฟล์ที่เหลือไม่ได้')
+            # The request UUID/path survive storage failures and uncertain metadata writes.
+            payload = item.get('payload')
+            if payload is None:
+                payload = {'request_key': str(uuid.uuid4()), 'id': batch['id'],
+                    'object_path': batch['id']+'/'+str(uuid.uuid4())+'.'+item['filename'].rsplit('.', 1)[-1].lower(),
+                    'filename': item['filename'], 'mime_type': item['mime_type'], 'size_bytes': item['size_bytes'],
+                    'sha256': item['sha256'], 'actor': safe_str(st.session_state.get('username'), 'purchase_manager')[:100]}
+                item['payload'] = payload
+            # A concurrent attachment may already have linked the same bytes; retain one copy only.
+            if any(f['sha256'] == item['sha256'] for f in detail['files']):
+                item['done'] = True
+                item.pop('contents', None)
+                continue
+            if len(detail['files']) >= 5:
+                raise ValueError('เอกสารมีไฟล์แนบครบ 5 ไฟล์แล้ว กรุณาตรวจไฟล์ในภาพรวม / ค้นหา')
+            response = purchase_document_storage('GET', payload['object_path'])
+            if response.status_code == 404:
+                response = purchase_document_storage('POST', payload['object_path'], item['contents'], item['mime_type'])
+                if response.status_code not in (200, 201):
+                    raise ValueError('ยังยืนยันการอัปโหลดไม่ได้ กรุณาลองแนบไฟล์ที่เหลืออีกครั้ง')
+                response = purchase_document_storage('GET', payload['object_path'])
+            if response.status_code != 200 or hashlib.sha256(response.content).hexdigest() != item['sha256']:
+                raise ValueError('ยังตรวจเนื้อหาไฟล์ที่อัปโหลดไม่ได้ กรุณาลองแนบไฟล์ที่เหลืออีกครั้ง')
+            # Only reached with no unresolved write. A known rejection can retry against the fresh version.
+            payload['expected_version'] = document['version']
+            if not submit_purchase_document('attach', payload.copy()):
+                batch['resume'] = False
+                return False
+            batch['resume'] = False
+        st.session_state.pop('_tpc_purchase_doc_attachment_batch', None)
+        st.session_state['_tpc_purchase_doc_notice'] = (
+            'บันทึก '+batch['doc_type']+' '+batch['document_no']+' พร้อมไฟล์แนบครบ '+str(len(batch['files']))+' ไฟล์แล้ว')
+        return True
+    except (ValueError, requests.RequestException) as exc:
+        batch['resume'] = False
+        batch['error'] = str(exc) or 'ยังยืนยันการแนบไฟล์ไม่ได้ กรุณาลองแนบไฟล์ที่เหลืออีกครั้ง'
+    return False
+
+
+def render_purchase_document_attachment_batch():
+    batch = st.session_state.get('_tpc_purchase_doc_attachment_batch')
+    if not batch or not batch.get('id'):
+        return False
+    if batch.get('resume'):
+        with st.spinner('กำลังแนบไฟล์กับเอกสารที่บันทึก…'):
+            if purchase_document_run_attachment_batch():
+                st.rerun()
+    with st.container(border=True):
+        st.markdown('#### 📎 ไฟล์แนบของ '+batch['doc_type']+' '+batch['document_no'])
+        st.warning('บันทึกเอกสารแล้ว แต่ไฟล์แนบยังไม่ครบ ไม่ต้องบันทึกเอกสารซ้ำ')
+        for item in batch['files']:
+            st.write(('✅ แนบแล้ว: ' if item['done'] else '⏳ รอแนบ: ')+item['filename'])
+        if batch.get('error'):
+            st.warning(batch['error'])
+        if st.button('ลองแนบไฟล์ที่เหลืออีกครั้ง', key='purchase_doc_batch_retry', type='primary'):
+            if purchase_document_run_attachment_batch():
+                st.rerun()
+        if st.button('แนบไฟล์ที่เหลือภายหลัง', key='purchase_doc_batch_later'):
+            st.session_state['_tpc_purchase_doc_selected'] = batch['id']
+            st.session_state.pop('_tpc_purchase_doc_attachment_batch', None)
+            st.session_state['_tpc_purchase_doc_batch_return_overview'] = True
+            st.session_state['_tpc_purchase_doc_notice'] = 'บันทึกเอกสารแล้ว สามารถเลือกไฟล์ที่เหลือแนบเพิ่มกับฉบับนี้ได้ภายหลัง'
+            st.rerun()
+        st.caption('ไฟล์ที่รออยู่เก็บไว้ระหว่างที่เซสชันยังเปิดอยู่ หากปิดเซสชันหรือเลือกแนบภายหลัง ให้เลือกไฟล์ที่เหลืออีกครั้งในภาพรวม / ค้นหา')
+    return True
+
+
 def render_purchase_document_files(detail):
     d = detail['document']
     for f in detail['files']:
@@ -8112,6 +8253,10 @@ def render_purchase_document_files(detail):
             except (ValueError, requests.RequestException) as exc:
                 st.error(str(exc))
     if d['status'] != 'active':
+        return
+    batch = st.session_state.get('_tpc_purchase_doc_attachment_batch')
+    if batch and batch.get('id') == d['id']:
+        st.info('มีไฟล์จากหน้าบันทึกรอแนบอยู่ เปิด ต้นทุนแผนงาน เพื่อลองแนบไฟล์ที่เหลือก่อน')
         return
     upload = st.session_state.get('_tpc_purchase_doc_upload')
     upload_error = st.session_state.pop('_tpc_purchase_doc_upload_error', None)
@@ -8439,14 +8584,22 @@ def render_purchase_document_workspace():
     if render_purchase_document_pending():
         return
     options = ['ภาพรวม / ค้นหา', 'บันทึก PR/PO']
+    if st.session_state.pop('_tpc_purchase_doc_batch_return_overview', False):
+        st.session_state['purchase_document_workspace'] = options[0]
     if st.session_state.get('purchase_document_workspace') not in options:
         st.session_state['purchase_document_workspace'] = options[0]
     section = st.radio('งานเอกสารจัดซื้อ', options, horizontal=True, key='purchase_document_workspace')
+    batch_waiting = render_purchase_document_attachment_batch()
     if section == 'บันทึก PR/PO':
+        if batch_waiting:
+            return
+        if st.session_state.get('_tpc_purchase_doc_upload'):
+            st.info('มีไฟล์แนบเดิมรอตรวจผล กรุณาเปิดเอกสารเดิมในภาพรวม / ค้นหาแล้วแนบให้เสร็จก่อนบันทึกฉบับใหม่')
+            return
         notice = st.session_state.pop('_tpc_purchase_doc_notice', None)
         if notice:
             st.success(notice)
-            st.caption('ไปที่ภาพรวม / ค้นหา เพื่อแนบรายการต้นฉบับกับเอกสารที่บันทึก')
+            st.caption('เปิดดู ดาวน์โหลด หรือแนบไฟล์เพิ่มได้ในภาพรวม / ค้นหา')
         render_purchase_document_entry()
     else:
         render_purchase_document_report()
