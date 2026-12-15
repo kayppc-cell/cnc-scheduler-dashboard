@@ -7699,15 +7699,16 @@ def purchase_document_guard():
 
 def purchase_document_command(action, data):
     purchase_document_guard()
-    if action not in ('report', 'detail', 'create', 'actual', 'cancel', 'attach', 'status', 'delete_preview', 'bulk_cancel'):
+    if action not in ('report', 'detail', 'create', 'actual', 'cancel', 'attach', 'status', 'delete_preview', 'bulk_cancel', 'edit', 'edit_history'):
         raise TPCPurchaseDocumentRejected('คำสั่งเอกสารไม่ถูกต้อง')
     try:
         headers = flow_api_headers(write=True)
     except ValueError as exc:
         raise TPCPurchaseDocumentRejected(str(exc)) from exc
     is_delete = action in ('delete_preview', 'bulk_cancel')
-    endpoint = 'tpc_purchase_document_bulk_cancel' if is_delete else 'tpc_purchase_document_command'
-    backend_action = ('preview' if action == 'delete_preview' else 'apply') if is_delete else action
+    is_edit = action in ('edit','edit_history')
+    endpoint = 'tpc_purchase_document_edit' if is_edit else ('tpc_purchase_document_bulk_cancel' if is_delete else 'tpc_purchase_document_command')
+    backend_action = ('apply' if action=='edit' else 'history') if is_edit else (('preview' if action=='delete_preview' else 'apply') if is_delete else action)
     response = requests.post(st.secrets['SUPABASE_URL'].rstrip('/') + '/rest/v1/rpc/' + endpoint,
                              headers=headers, json={'p_action': backend_action, 'p_data': data}, timeout=25)
     try:
@@ -7716,6 +7717,8 @@ def purchase_document_command(action, data):
         raise ValueError('ยังยืนยันผลเอกสารไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ') from exc
     if response.status_code in (400, 401, 403, 404, 409, 422):
         if response.status_code == 404:
+            if is_edit:
+                raise TPCPurchaseDocumentRejected('กรุณารัน TPC_Purchase_Document_Edit_Setup.sql ก่อนใช้หน้าแก้ไขเอกสาร')
             raise TPCPurchaseDocumentRejected('กรุณารัน TPC_Purchase_Summary_Delete_Setup.sql ก่อนใช้ปุ่มลบเอกสาร' if is_delete else 'กรุณารัน TPC_Purchase_Documents_Setup.sql ก่อนใช้งานครั้งแรก')
         raise TPCPurchaseDocumentRejected(result.get('message', 'ฐานข้อมูลปฏิเสธคำขอ') if isinstance(result, dict) else 'ฐานข้อมูลปฏิเสธคำขอ')
     if response.status_code != 200 or not isinstance(result, dict) or result.get('ok') is not True or result.get('document_version') != 1:
@@ -7748,11 +7751,17 @@ def purchase_document_finish(receipt):
         st.session_state.pop('_tpc_purchase_doc_upload', None)
     if receipt.get('deleted_count'):
         st.session_state['_tpc_purchase_doc_delete_restore'] = st.session_state.pop('_tpc_purchase_doc_delete_return_filters', {})
+    if receipt.get('edited') and pending:
+        data = pending['data']
+        st.session_state['_tpc_purchase_doc_edit_restore'] = {'selected':receipt['id'],'keyword':data['document_no']}
+        for key in ('_tpc_purchase_doc_edit_list','_tpc_purchase_doc_edit_snapshot','_tpc_purchase_doc_edit_grid','_tpc_purchase_doc_edit_history'):
+            st.session_state.pop(key,None)
+    st.session_state.pop('_tpc_purchase_doc_edit_confirmation',None)
     st.session_state['_tpc_purchase_doc_selected'] = receipt['id']
     if not (is_batch and pending['action'] == 'attach'):
         st.session_state['_tpc_purchase_doc_form_version'] = st.session_state.get('_tpc_purchase_doc_form_version', 0) + 1
     st.session_state['_tpc_purchase_doc_notice'] = ('ลบเอกสารแล้ว '+str(receipt['deleted_count'])+' ฉบับ เก็บประวัติไว้ในรายการยกเลิก'
-        if receipt.get('deleted_count') else 'บันทึกเอกสารเรียบร้อยแล้ว')
+        if receipt.get('deleted_count') else ('บันทึกการแก้ไขเอกสารและเก็บประวัติแล้ว' if receipt.get('edited') else 'บันทึกเอกสารเรียบร้อยแล้ว'))
     fetch_purchase_costs.clear()
     return True
 
@@ -7776,6 +7785,7 @@ def submit_purchase_document(action, data):
         st.session_state.pop('_tpc_purchase_doc_pending', None)
         st.session_state.pop('_tpc_purchase_doc_confirmation', None)
         st.session_state.pop('_tpc_purchase_doc_delete_confirmation', None)
+        st.session_state.pop('_tpc_purchase_doc_edit_confirmation', None)
         st.error(str(exc))
     except (ValueError, requests.RequestException):
         st.session_state['_tpc_purchase_doc_notice'] = 'ยังยืนยันผลไม่ได้ กรุณาตรวจผลคำขอเดิมก่อนทำรายการต่อ'
@@ -8398,19 +8408,6 @@ def render_purchase_document_detail(document_id):
         if d['status'] != 'active':
             st.info('เอกสารนี้ยกเลิกแล้ว เปิดดาวน์โหลดไฟล์เดิมได้ แต่แนบไฟล์เพิ่มไม่ได้')
         render_purchase_document_files(detail)
-    if d['status'] == 'active':
-        with st.expander('ยกเลิกเอกสารที่บันทึกผิด (เก็บประวัติ)'):
-            st.caption('หากแก้เลขเอกสารหรือยอดสั่ง ให้ยกเลิกฉบับผิดแล้วบันทึกใหม่ เอกสารที่ยกเลิกไม่นับรวมรายงาน')
-            with st.form('purchase_doc_cancel_'+d['id']+'_'+str(d['version'])):
-                reason = st.text_input('เหตุผลยกเลิก *', max_chars=500)
-                confirmed = st.checkbox('ยืนยันยกเลิกเอกสารนี้ทั้งฉบับและทุกแผนที่แบ่งไว้')
-                cancelled = st.form_submit_button('ยกเลิกเอกสาร')
-            if cancelled:
-                if not reason.strip() or not confirmed:
-                    st.error('ระบุเหตุผลและติ๊กยืนยันก่อนยกเลิก')
-                elif submit_purchase_document('cancel', {'request_key': str(uuid.uuid4()), 'id': d['id'], 'expected_version': d['version'],
-                        'reason': reason.strip(), 'actor': safe_str(st.session_state.get('username'), 'purchase_manager')[:100]}):
-                    st.rerun()
 
 
 @st.dialog('ยืนยันลบเอกสาร PR/PO')
@@ -8455,7 +8452,7 @@ def render_purchase_document_delete_selector(report, prefix):
         active[row['document_id']] = row
         plans.setdefault(row['document_id'], set()).add(row['plan_code'])
     st.markdown('#### เลือกเอกสารเพื่อลบ')
-    st.caption('หนึ่งแถวคือหนึ่งเอกสารจากผลค้นหาหน้านี้ ลบทั้งฉบับทุกแผน ไม่ใช่เฉพาะแถวแบ่งยอดที่มองเห็น และมีสรุปให้ยืนยันก่อนลบ')
+    st.caption('เลือกได้หนึ่งหรือหลายฉบับจากผลค้นหาหน้านี้ ระบบให้ตรวจสรุปและยืนยันก่อนยกเลิกทั้งฉบับทุกแผน ยอดจะออกจากรายงานและเก็บประวัติพร้อมไฟล์แนบไว้')
     if not active:
         st.info('ไม่มีเอกสารที่ยังใช้งานในหน้านี้ให้เลือกเพื่อลบ')
         return
@@ -8634,18 +8631,255 @@ def render_purchase_legacy_archive():
         render_purchase_legacy_records()
 
 
+
+def purchase_document_edit_grid(detail):
+    d = detail['document']
+    token = d['id']+':'+str(d['version'])
+    state = st.session_state.get('_tpc_purchase_doc_edit_grid')
+    if not state or state['token']!=token:
+        manual = any(r.get('vat_rate') is None and int(r['vat_cents'])>0 for r in detail['allocations'])
+        state = {'token':token,'epoch':0,'mode':'manual' if manual else 'rate','seed':[
+            {'id':r['id'],'แผนงาน':r['plan_code'],'ประเภทต้นทุน':purchase_document_cost_type_label(r),
+             'ก่อน VAT (บาท)':purchase_report_money(r['base_cents']),
+             'VAT (%)':purchase_document_vat_rate_label(r['vat_rate']).rstrip('%') if r.get('vat_rate') is not None else '',
+             'VAT (บาท)':purchase_report_money(r['vat_cents'])} for r in detail['allocations']]}
+        st.session_state['_tpc_purchase_doc_edit_grid'] = state
+    mode = st.radio('วิธีแก้ไข VAT',['คำนวณจากอัตรา (%)','กรอก VAT ตามเอกสาร (บาท)'],
+        index=1 if state['mode']=='manual' else 0,horizontal=True,key='purchase_doc_edit_vat_'+token)
+    new_mode = 'rate' if mode=='คำนวณจากอัตรา (%)' else 'manual'
+    key = 'purchase_doc_edit_grid_'+token+'_'+str(state['epoch'])
+    if new_mode!=state['mode']:
+        old_tax = 'VAT (%)' if state['mode']=='rate' else 'VAT (บาท)'
+        for position, changes in (st.session_state.get(key,{}).get('edited_rows') or {}).items():
+            index = int(position)
+            if 0 <= index < len(state['seed']):
+                for col in ('ก่อน VAT (บาท)',old_tax):
+                    if col in changes:
+                        state['seed'][index][col] = changes[col]
+                if state['mode']=='rate':
+                    try:
+                        amount = purchase_document_row_amounts(state['seed'][index],preview=True)
+                        state['seed'][index]['VAT (บาท)'] = purchase_report_money(amount['vat_cents'])
+                    except ValueError:
+                        pass
+                elif old_tax in changes:
+                    state['seed'][index]['VAT (%)'] = ''
+        state.update(mode=new_mode,epoch=state['epoch']+1)
+        key = 'purchase_doc_edit_grid_'+token+'_'+str(state['epoch'])
+    tax = 'VAT (%)' if new_mode=='rate' else 'VAT (บาท)'
+    columns = ['id','แผนงาน','ประเภทต้นทุน','ก่อน VAT (บาท)',tax]
+    frame = st.data_editor(pd.DataFrame(state['seed'])[columns],hide_index=True,num_rows='fixed',use_container_width=True,
+        key=key,disabled=['id','แผนงาน','ประเภทต้นทุน'],column_config={'id':None,
+            'ก่อน VAT (บาท)':st.column_config.TextColumn(required=False),tax:st.column_config.TextColumn(required=False)})
+    st.caption('แก้ข้อมูลเอกสารและยอดของแถวเดิม แผนงานและประเภทต้นทุนแสดงให้อ้างอิง | ช่องอัตรา VAT เว้นว่างหรือใส่ 0 = ไม่คิด VAT')
+    return frame,new_mode
+
+
+def purchase_document_edit_amounts(detail, frame, mode, preview=False):
+    from decimal import Decimal, ROUND_HALF_UP
+    originals = {r['id']:r for r in detail['allocations']}
+    records = frame.to_dict('records')
+    if len(records)!=len(originals) or {r.get('id') for r in records}!=set(originals):
+        raise ValueError('ต้องส่งแถวเดิมให้ครบโดยไม่ซ้ำ')
+    result = []
+    for row in records:
+        old = originals[row['id']]
+        if mode=='rate':
+            amount = purchase_document_row_amounts(row,preview=preview)
+        else:
+            value = row.get('ก่อน VAT (บาท)')
+            blank = value is None or (isinstance(value,str) and not value.strip()) or (not isinstance(value,str) and pd.isna(value))
+            base = 0 if preview and blank else purchase_document_cents(value)
+            vat = purchase_document_vat_cents(row.get('VAT (บาท)'))
+            rate = old.get('vat_rate')
+            if rate is not None and int((Decimal(base)*Decimal(str(rate))/100).quantize(Decimal('1'),rounding=ROUND_HALF_UP))!=vat:
+                rate = None
+            amount = {'base_cents':base,'vat_cents':vat,'vat_rate':rate}
+        if not preview and amount['base_cents']+amount['vat_cents']<=0:
+            raise ValueError('แต่ละแถวต้องมียอดมากกว่า 0')
+        result.append({'id':old['id'],**amount})
+    return result
+
+
+def render_purchase_document_edit_history(detail):
+    d = detail['document']
+    with st.expander('ประวัติการแก้ไขเอกสาร'):
+        if st.button('โหลดประวัติการแก้ไข',key='purchase_doc_edit_history_'+d['id']):
+            try:
+                data = purchase_document_command('edit_history',{'id':d['id']})
+                st.session_state['_tpc_purchase_doc_edit_history'] = {'id':d['id'],'version':d['version'],'data':data}
+            except (ValueError,requests.RequestException) as exc:
+                st.error(str(exc))
+        cached = st.session_state.get('_tpc_purchase_doc_edit_history')
+        if not cached or cached['id']!=d['id'] or cached['version']!=d['version']:
+            return
+        history = cached['data']
+        if not history['rows']:
+            st.info('ยังไม่มีประวัติการแก้ไข')
+            return
+        rows = []
+        for h in history['rows']:
+            before,after = h['data']['before'],h['data']['after']
+            rows.append({'เวลาแก้ไข':pd.Timestamp(h['created_at']).tz_convert('Asia/Bangkok').strftime('%d/%m/%Y %H:%M'),
+                'ผู้แก้ไข':h['actor'],'เลขเอกสารเดิม':before['document_no'],'เลขเอกสารใหม่':after['document_no'],
+                'รวม VAT เดิม':purchase_report_money(int(before['base_cents'])+int(before['vat_cents'])),
+                'รวม VAT ใหม่':purchase_report_money(int(after['base_cents'])+int(after['vat_cents'])),
+                'หมายเหตุแก้ไข':h['data']['input'].get('edit_reason','')})
+        st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+        st.caption(f"แสดง {len(rows)} จาก {history['count']} ครั้ง (สูงสุด 100 ครั้งล่าสุด) ประวัติทั้งหมดเก็บไว้ในฐานข้อมูล")
+
+
+@st.dialog('ยืนยันแก้ไขเอกสาร PR/PO')
+def render_purchase_document_edit_confirmation(token):
+    state = st.session_state.get('_tpc_purchase_doc_edit_confirmation')
+    if (not st.session_state.get('purchase_authenticated') or st.session_state.get('current_view')!='🛒 จัดซื้อและต้นทุนแผนงาน'
+            or st.session_state.get('purchase_section_v1')!='ต้นทุนแผนงาน'
+            or st.session_state.get('purchase_document_workspace')!='แก้ไขเอกสาร' or not state or state['token']!=token
+            or st.session_state.get('_tpc_purchase_doc_pending')
+            or st.session_state.get('purchase_doc_edit_selected')!=state['data']['id']
+            or st.session_state.get('_tpc_purchase_doc_form_version',0)!=state['form_version']):
+        st.info('กรุณาเปิดหน้าแก้ไขเอกสารใหม่')
+        return
+    before,data = state['before'],state['data']
+    st.write(before['doc_type']+' '+before['document_no']+' → '+data['document_no'])
+    st.dataframe(pd.DataFrame([{'ข้อมูล':label,'ค่าเดิม':old,'ค่าใหม่':new} for label,old,new in (
+        ('เลขเอกสาร',before['document_no'],data['document_no']),('วันที่เอกสาร',date.fromisoformat(before['document_date']).strftime('%d/%m/%Y'),date.fromisoformat(data['document_date']).strftime('%d/%m/%Y')),
+        ('ผู้ขาย/ผู้รับจ้าง',before['supplier'],data['supplier']),('หมายเหตุ',before['note'],data['note']),
+        ('ยอดก่อน VAT',purchase_report_money(before['base_cents']),purchase_report_money(data['base_cents'])),
+        ('VAT',purchase_report_money(before['vat_cents']),purchase_report_money(data['vat_cents'])),
+        ('รวม VAT',purchase_report_money(before['base_cents']+before['vat_cents']),purchase_report_money(data['base_cents']+data['vat_cents'])))]),hide_index=True)
+    st.caption('ไฟล์แนบ การอ้างอิง PR แผน/ประเภท และยอดรับ/ใช้จริงคงเดิม ระบบเก็บค่าก่อน–หลังพร้อมผู้แก้ไข')
+    a,b = st.columns(2)
+    if a.button('ยืนยันบันทึกการแก้ไข',type='primary',key='purchase_doc_edit_confirm'):
+        if submit_purchase_document('edit',data):
+            st.rerun()
+    if b.button('กลับไปแก้ไข',key='purchase_doc_edit_back'):
+        st.session_state.pop('_tpc_purchase_doc_edit_confirmation',None)
+        st.rerun()
+
+
+@st.fragment
+def render_purchase_document_edit():
+    purchase_document_guard()
+    if (st.session_state.get('purchase_section_v1')!='ต้นทุนแผนงาน'
+            or st.session_state.get('purchase_document_workspace')!='แก้ไขเอกสาร'
+            or st.session_state.get('_tpc_purchase_doc_pending')):
+        return
+    st.session_state.pop('_tpc_purchase_doc_edit_confirmation',None)
+    notice = st.session_state.pop('_tpc_purchase_doc_notice',None)
+    if notice:
+        st.success(notice)
+    st.markdown('### แก้ไขเอกสาร PR/PO')
+    st.caption('เลือกเอกสารแล้วแก้ข้อมูลหรือยอดของแถวเดิมได้ ระบบเก็บประวัติก่อน–หลังและไฟล์แนบเดิม')
+    with st.form('purchase_doc_edit_search_form'):
+        a,b = st.columns(2)
+        keyword = a.text_input('ค้นหาเลขเอกสาร / แผน / ผู้ขาย',max_chars=250,key='purchase_doc_edit_keyword')
+        status = b.selectbox('สถานะเอกสาร',['ใช้งาน','ยกเลิก (ดูประวัติ)'],key='purchase_doc_edit_status')
+        search = st.form_submit_button('ค้นหา / อัปเดตรายการ')
+    listing = st.session_state.get('_tpc_purchase_doc_edit_list')
+    if search or listing is None:
+        try:
+            listing = purchase_document_command('report',{'quick':'active' if status=='ใช้งาน' else 'cancelled','keyword':keyword,'limit':200})
+            st.session_state['_tpc_purchase_doc_edit_list'] = listing
+            st.session_state.pop('_tpc_purchase_doc_edit_snapshot',None)
+        except (ValueError,requests.RequestException) as exc:
+            st.error(str(exc))
+            return
+    docs = {r['document_id']:r for r in listing['rows']}
+    if not docs:
+        st.info('ไม่พบเอกสารตามที่ค้นหา')
+        return
+    if listing['count']>len(listing['rows']):
+        st.caption('แสดงจาก 200 แถวแรก กรุณาค้นหาเลขเอกสารให้เจาะจง')
+    if st.session_state.get('purchase_doc_edit_selected') not in docs:
+        st.session_state.pop('purchase_doc_edit_selected',None)
+    chosen = st.selectbox('เลือกเอกสารที่ต้องการแก้ไข',list(docs),index=None,
+        format_func=lambda k:docs[k]['doc_type']+' '+docs[k]['document_no']+' | '+date.fromisoformat(docs[k]['document_date']).strftime('%d/%m/%Y'),
+        placeholder='เลือก PR/PO ก่อนแก้ไข',key='purchase_doc_edit_selected')
+    if chosen is None:
+        return
+    snapshot = st.session_state.get('_tpc_purchase_doc_edit_snapshot')
+    if st.button('โหลดข้อมูลเอกสารล่าสุด',key='purchase_doc_edit_reload') or not snapshot or snapshot['document']['id']!=chosen:
+        try:
+            snapshot = purchase_document_command('detail',{'id':chosen})
+            st.session_state['_tpc_purchase_doc_edit_snapshot'] = snapshot
+        except (ValueError,requests.RequestException) as exc:
+            st.error(str(exc))
+            return
+    d = snapshot['document']
+    st.info(d['doc_type']+' '+d['document_no']+' | แผน '+', '.join(sorted({r['plan_code'] for r in snapshot['allocations']})))
+    render_purchase_document_edit_history(snapshot)
+    if d['status']!='active':
+        st.info('เอกสารยกเลิกแล้ว ดูประวัติได้ แต่แก้ไขไม่ได้')
+        return
+    key = d['id']+'_'+str(d['version'])
+    with st.container(border=True):
+        a,b,c = st.columns(3)
+        number = a.text_input('เลขที่เอกสาร *',value=d['document_no'],max_chars=100,key='purchase_doc_edit_number_'+key)
+        day = b.date_input('วันที่เอกสาร *',value=date.fromisoformat(d['document_date']),format='DD/MM/YYYY',key='purchase_doc_edit_date_'+key)
+        supplier = c.text_input('ผู้ขาย/ผู้รับจ้าง',value=d['supplier'],max_chars=250,key='purchase_doc_edit_supplier_'+key)
+        frame,mode = purchase_document_edit_grid(snapshot)
+        try:
+            amounts = purchase_document_edit_amounts(snapshot,frame,mode,preview=True)
+            a,b,c = st.columns(3)
+            a.metric('ยอดก่อน VAT ใหม่',purchase_report_money(sum(r['base_cents'] for r in amounts)))
+            b.metric('VAT ใหม่',purchase_report_money(sum(r['vat_cents'] for r in amounts)))
+            c.metric('รวม VAT ใหม่',purchase_report_money(sum(r['base_cents']+r['vat_cents'] for r in amounts)))
+        except ValueError:
+            st.info('กรอกยอดเงินให้ถูกต้องเพื่อแสดงยอดรวม')
+        note = st.text_area('หมายเหตุเอกสาร',value=d['note'],max_chars=2000,key='purchase_doc_edit_note_'+key)
+        reason = st.text_input('หมายเหตุการแก้ไข (ถ้ามี)',max_chars=500,key='purchase_doc_edit_reason_'+key)
+        save = st.button('ตรวจและบันทึกการแก้ไข',type='primary',key='purchase_doc_edit_save_'+key)
+    if save:
+        try:
+            if not number.strip():
+                raise ValueError('กรุณากรอกเลขที่เอกสาร')
+            amounts = purchase_document_edit_amounts(snapshot,frame,mode)
+            base,vat = sum(r['base_cents'] for r in amounts),sum(r['vat_cents'] for r in amounts)
+            if base>99999999999 or vat>99999999999:
+                raise ValueError('ยอดรวมเกินช่วงที่รองรับ')
+            data = {'request_key':str(uuid.uuid4()),'id':chosen,'expected_version':d['version'],'doc_type':d['doc_type'],
+                'document_no':number.strip(),'document_date':day.isoformat(),'supplier':supplier.strip(),'note':note,
+                'base_cents':base,'vat_cents':vat,'allocations':amounts,'edit_reason':reason,
+                'actor':safe_str(st.session_state.get('username'),'purchase_manager')[:100]}
+            from decimal import Decimal
+            originals = {r['id']:r for r in snapshot['allocations']}
+            rate_value = lambda r:None if r is None else Decimal(str(r))
+            changed = (data['document_no']!=d['document_no'] or data['document_date']!=d['document_date']
+                or data['supplier']!=d['supplier'] or data['note']!=d['note']
+                or any(r['base_cents']!=originals[r['id']]['base_cents'] or r['vat_cents']!=originals[r['id']]['vat_cents']
+                    or rate_value(r['vat_rate'])!=rate_value(originals[r['id']].get('vat_rate')) for r in amounts))
+            if not changed:
+                st.info('ยังไม่มีข้อมูลที่เปลี่ยนแปลง')
+                return
+            token = str(uuid.uuid4())
+            st.session_state['_tpc_purchase_doc_edit_confirmation'] = {'token':token,'data':data,'before':d,
+                'form_version':st.session_state.get('_tpc_purchase_doc_form_version',0)}
+            render_purchase_document_edit_confirmation(token)
+        except ValueError as exc:
+            st.error(str(exc))
+
 def render_purchase_document_workspace():
     purchase_document_guard()
     if render_purchase_document_pending():
         return
-    options = ['ภาพรวม / ค้นหา', 'บันทึก PR/PO']
+    options = ['ภาพรวม / ค้นหา', 'บันทึก PR/PO', 'แก้ไขเอกสาร']
+    restore = st.session_state.pop('_tpc_purchase_doc_edit_restore',None)
+    if restore:
+        st.session_state['purchase_document_workspace'] = 'แก้ไขเอกสาร'
+        st.session_state['purchase_doc_edit_selected'] = restore['selected']
+        st.session_state['purchase_doc_edit_keyword'] = restore['keyword']
+        st.session_state['purchase_doc_edit_status'] = 'ใช้งาน'
     if st.session_state.pop('_tpc_purchase_doc_batch_return_overview', False):
         st.session_state['purchase_document_workspace'] = options[0]
     if st.session_state.get('purchase_document_workspace') not in options:
         st.session_state['purchase_document_workspace'] = options[0]
     section = st.radio('งานเอกสารจัดซื้อ', options, horizontal=True, key='purchase_document_workspace')
     batch_waiting = render_purchase_document_attachment_batch()
-    if section == 'บันทึก PR/PO':
+    if section == 'แก้ไขเอกสาร':
+        if not batch_waiting:
+            render_purchase_document_edit()
+    elif section == 'บันทึก PR/PO':
         if batch_waiting:
             return
         if st.session_state.get('_tpc_purchase_doc_upload'):
