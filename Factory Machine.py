@@ -8649,6 +8649,214 @@ def render_purchase_document_workspace():
         render_purchase_document_report()
 
 
+
+def purchase_document_total_report(filters):
+    purchase_document_guard()
+    response = requests.post(st.secrets['SUPABASE_URL'].rstrip('/')+'/rest/v1/rpc/tpc_purchase_total_report',
+        headers=flow_api_headers(write=True), json={'p_data':filters}, timeout=25)
+    if response.status_code == 404:
+        raise ValueError('กรุณารัน TPC_Purchase_Total_Summary_Setup.sql เพื่อเปิดหน้าสรุปต้นทุนทั้งหมด')
+    try:
+        result = response.json()
+    except ValueError as exc:
+        raise ValueError('อ่านสรุปต้นทุนไม่สำเร็จ กรุณาลองใหม่') from exc
+    if response.status_code in (400,401,403,409,422):
+        raise ValueError(result.get('message','อ่านสรุปต้นทุนไม่ได้') if isinstance(result,dict) else 'อ่านสรุปต้นทุนไม่ได้')
+    if response.status_code != 200 or not isinstance(result,dict) or result.get('ok') is not True or result.get('total_report_version') != 1:
+        raise ValueError('อ่านสรุปต้นทุนไม่สำเร็จ กรุณาลองใหม่')
+    return result
+
+
+def purchase_document_total_category_label(key):
+    source, _, name = key.partition(':')
+    return ('จัดซื้อ · '+purchase_cost_type_label(name)) if source == 'purchase' else 'ส่วนกลาง · '+name
+
+
+def purchase_document_total_group_rows(report):
+    mode = report['filters'].get('group_by','category')
+    def label(key):
+        if mode == 'category':
+            return purchase_document_total_category_label(key)
+        if mode == 'month':
+            year, month = key.split('-')
+            return MONTHLY_EXPENSE_MONTHS[int(month)-1]+' '+year
+        return key or 'ส่วนกลาง (ไม่ผูกแผน)'
+    return [{'รายการ':label(r['group_key']), 'PR':purchase_report_money(r['pr_base']),
+        'PO ก่อน VAT':purchase_report_money(r['po_base']), 'PO VAT':purchase_report_money(r['po_vat']),
+        'PO รวม VAT':purchase_report_money(r['po_total']), 'ค่าใช้จ่ายส่วนกลาง':purchase_report_money(r['expense_total']),
+        'ยอดรวม (PO + ส่วนกลาง)':purchase_report_money(r['combined_total'])} for r in report['groups']]
+
+
+def purchase_document_total_detail_rows(report):
+    result = []
+    for r in report['rows']:
+        kind = r['kind']
+        result.append({'ประเภท':kind if kind != 'expense' else 'ส่วนกลาง', 'เลขที่เอกสาร':r['document_no'] or '—',
+            'วันที่เอกสาร':datetime.strptime(r['document_date'],'%Y-%m-%d').strftime('%d/%m/%Y'),
+            'เดือนที่นับ':r['record_month'][:7], 'แผนงาน':r['plan_code'] or 'ส่วนกลาง (ไม่ผูกแผน)',
+            'ประเภทต้นทุน':purchase_cost_type_label(r['item_type']) if r['source']=='purchase' else r['item_type'],
+            'รายละเอียด':r['description'], 'ผู้ขาย/ผู้รับเงิน':r['supplier'],
+            'PR':purchase_report_money(r['base_cents']) if kind=='PR' else '—',
+            'PO ก่อน VAT':purchase_report_money(r['base_cents']) if kind=='PO' else '—',
+            'PO VAT':purchase_report_money(r['vat_cents']) if kind=='PO' else '—',
+            'PO รวม VAT':purchase_report_money(r['gross_cents']) if kind=='PO' else '—',
+            'ค่าใช้จ่ายส่วนกลาง':purchase_report_money(r['gross_cents']) if kind=='expense' else '—'})
+    return result
+
+
+def build_purchase_document_total_print(report):
+    if len(report['rows']) != report['count'] or len(report['groups']) != report['group_count']:
+        raise ValueError('ข้อมูลสำหรับพิมพ์ยังไม่ครบ กรุณาเตรียมพิมพ์ทั้งหมดหรือกรองให้แคบลง')
+    esc = lambda value: html.escape(str(value))
+    def table(rows):
+        if not rows:
+            return '<p>ไม่พบรายการ</p>'
+        return '<table><thead><tr>'+''.join('<th>'+esc(k)+'</th>' for k in rows[0])+'</tr></thead><tbody>'+''.join(
+            '<tr>'+''.join('<td>'+esc(v)+'</td>' for v in row.values())+'</tr>' for row in rows)+'</tbody></table>'
+    f,t = report['filters'],report['totals']
+    period = (f['start_month'][:7]+' ถึง '+f['end_month'][:7]) if f.get('start_month') else 'ทุกเดือน'
+    source = {'all':'PR/PO และค่าใช้จ่ายส่วนกลาง','purchase':'PR/PO','expense':'ค่าใช้จ่ายส่วนกลาง'}[f['source']]
+    categories = ', '.join(purchase_document_total_category_label(k) for k in f.get('categories',[])) or 'ทุกประเภท'
+    details = {'all':'ทั้งหมด','PR':'PR ขอซื้อ','PO':'PO สั่งซื้อ','expense':'ค่าใช้จ่ายส่วนกลาง','combined':'ยอดรวม (PO + ส่วนกลาง)'}[f['detail_kind']]
+    grouping = {'category':'ประเภทต้นทุน','plan':'แผนงาน','month':'เดือน'}[f['group_by']]
+    totals = [{'รายการ':'รวมตามตัวกรอง','PR':purchase_report_money(t['pr_base']), 'PO ก่อน VAT':purchase_report_money(t['po_base']),
+        'PO VAT':purchase_report_money(t['po_vat']), 'PO รวม VAT':purchase_report_money(t['po_total']),
+        'ค่าใช้จ่ายส่วนกลาง':purchase_report_money(t['expense_total']), 'ยอดรวม (PO + ส่วนกลาง)':purchase_report_money(t['combined_total'])}]
+    return ('<!doctype html><html lang="th"><meta charset="utf-8"><title>สรุปต้นทุนทั้งหมด</title>'
+        '<style>@page{size:A4 landscape;margin:10mm}body{font-family:Tahoma,sans-serif;font-size:9px}'
+        'h1{font-size:18px}table{width:100%;border-collapse:collapse;margin:12px 0}th,td{border:1px solid #777;padding:4px;vertical-align:top;overflow-wrap:anywhere}'
+        'th{background:#dae4ed}thead{display:table-header-group}tr{break-inside:avoid}</style><body><h1>สรุปต้นทุนทั้งหมด</h1>'
+        '<p>ช่วงเดือน: '+esc(period)+' | แหล่งข้อมูล: '+esc(source)+' | แผน: '+esc(', '.join(f.get('plans',[])) or 'ทุกแผน')+'</p>'
+        '<p>ประเภทต้นทุน: '+esc(categories)+' | ค้นหา: '+esc(f.get('keyword') or 'ไม่ระบุ')+'</p>'
+        '<p>ยอดรวม = PO รวม VAT + ค่าใช้จ่ายส่วนกลาง; PR แสดงยอดขอซื้อก่อน VAT แยกและไม่นับรวมซ้ำกับ PO</p>'
+        '<p>PR/PO อิงเดือนวันที่เอกสาร; ส่วนกลางอิงเดือนค่าใช้จ่ายที่บันทึกไว้ เมื่อเลือกแผนจะไม่รวมค่าใช้จ่ายส่วนกลาง</p>'
+        +table(totals)+'<h2>สรุปแยกตาม'+esc(grouping)+'</h2>'+table(purchase_document_total_group_rows(report))
+        +'<h2>รายละเอียดของยอด: '+esc(details)+'</h2><p>ยอดสรุปด้านบนเป็นยอดทั้งหมดตามตัวกรอง ส่วนรายละเอียดแสดงเฉพาะยอดที่เลือก</p>'
+        +table(purchase_document_total_detail_rows(report))+'<p>จัดทำเมื่อ '+esc(get_bangkok_str())+'</p></body></html>')
+
+
+def render_purchase_document_total_print(report):
+    encoded = base64.b64encode(build_purchase_document_total_print(report).encode()).decode('ascii')
+    components.html('''<button style="background:#b91c1c;color:white;padding:10px 16px;border:0;border-radius:6px;cursor:pointer" onclick="const w=window.open('','_blank');if(!w){alert('กรุณาอนุญาต Pop-up');return;}w.document.write(new TextDecoder().decode(Uint8Array.from(atob('''+"'"+encoded+"'"+'''),c=>c.charCodeAt(0))));w.document.close();w.focus();setTimeout(()=>w.print(),500);">พิมพ์ / บันทึก PDF</button>''',height=55)
+
+
+
+def reset_purchase_document_total_filters(scope_only=False):
+    if (not st.session_state.get('purchase_authenticated')
+            or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'
+            or st.session_state.get('purchase_section_v1') != 'สรุปต้นทุนทั้งหมด'):
+        return
+    suffixes = ('plans','categories','detail','offset','print','fingerprint') if scope_only else (
+        'period','source','keyword','start_year','start_month','end_year','end_month','group','detail',
+        'plans','categories','offset','print','fingerprint')
+    for suffix in suffixes:
+        st.session_state.pop('purchase_total_'+suffix,None)
+
+
+@st.fragment
+def render_purchase_document_total_summary():
+    if (not st.session_state.get('purchase_authenticated')
+            or st.session_state.get('current_view') != '🛒 จัดซื้อและต้นทุนแผนงาน'):
+        return
+    st.markdown('### สรุปต้นทุนทั้งหมด')
+    st.caption('อ่านจากเอกสาร PR/PO และค่าใช้จ่ายประจำเดือนที่ใช้งาน ไม่นับรายการยกเลิก | ยอดรวม = PO รวม VAT + ค่าใช้จ่ายส่วนกลาง โดยแสดง PR แยกไว้')
+    now = get_bangkok_now().date()
+    prefix = 'purchase_total'
+    st.button('ล้างตัวกรอง',key=prefix+'_reset',on_click=reset_purchase_document_total_filters)
+    a,b,c = st.columns(3)
+    period = a.selectbox('ช่วงเดือน',['เดือนนี้','เลือกช่วงเดือน','ทั้งหมด'],key=prefix+'_period')
+    source_label = b.selectbox('แหล่งต้นทุน',['ทั้งหมด','เอกสาร PR/PO','ค่าใช้จ่ายส่วนกลาง'],key=prefix+'_source',
+        on_change=reset_purchase_document_total_filters,args=(True,))
+    keyword = c.text_input('ค้นหาเลขเอกสาร / แผน / ประเภท / ผู้ขาย',max_chars=250,key=prefix+'_keyword')
+    first_month = last_month = now.replace(day=1)
+    if period == 'เลือกช่วงเดือน':
+        a,b,c,d = st.columns(4)
+        start_year = a.number_input('ปีเริ่มต้น (ค.ศ.)',min_value=2000,max_value=2100,value=now.year,step=1,key=prefix+'_start_year')
+        start_month = b.selectbox('เดือนเริ่มต้น',list(range(1,13)),index=now.month-1,format_func=lambda n:MONTHLY_EXPENSE_MONTHS[n-1],key=prefix+'_start_month')
+        end_year = c.number_input('ปีสิ้นสุด (ค.ศ.)',min_value=2000,max_value=2100,value=now.year,step=1,key=prefix+'_end_year')
+        end_month = d.selectbox('เดือนสิ้นสุด',list(range(1,13)),index=now.month-1,format_func=lambda n:MONTHLY_EXPENSE_MONTHS[n-1],key=prefix+'_end_month')
+        first_month = now.replace(year=int(start_year),month=start_month,day=1)
+        last_month = now.replace(year=int(end_year),month=end_month,day=1)
+    elif period == 'ทั้งหมด':
+        first_month = last_month = None
+    if first_month and first_month > last_month:
+        st.warning('เดือนเริ่มต้นต้องไม่อยู่หลังเดือนสิ้นสุด')
+        return
+    group_label = st.selectbox('สรุปแยกตาม',['ประเภทต้นทุน','แผนงาน','เดือน'],key=prefix+'_group')
+    detail_label = st.selectbox('ดูรายละเอียดของยอด',['ยอดรวม (PO + ส่วนกลาง)','PR ขอซื้อ','PO สั่งซื้อ','ค่าใช้จ่ายส่วนกลาง','ทั้งหมด'],key=prefix+'_detail')
+    plans = st.session_state.get(prefix+'_plans',[])
+    categories = st.session_state.get(prefix+'_categories',[])
+    filters = {'source':{'ทั้งหมด':'all','เอกสาร PR/PO':'purchase','ค่าใช้จ่ายส่วนกลาง':'expense'}[source_label],
+        'start_month':first_month.isoformat() if first_month else None,'end_month':last_month.isoformat() if last_month else None,
+        'plans':plans,'categories':categories,'keyword':keyword,
+        'group_by':{'ประเภทต้นทุน':'category','แผนงาน':'plan','เดือน':'month'}[group_label],
+        'detail_kind':{'ทั้งหมด':'all','PR ขอซื้อ':'PR','PO สั่งซื้อ':'PO','ค่าใช้จ่ายส่วนกลาง':'expense','ยอดรวม (PO + ส่วนกลาง)':'combined'}[detail_label]}
+    fingerprint = hashlib.sha256(json.dumps(filters,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    if st.session_state.get(prefix+'_fingerprint') != fingerprint:
+        st.session_state[prefix+'_offset'] = 0
+        st.session_state.pop(prefix+'_print',None)
+        st.session_state[prefix+'_fingerprint'] = fingerprint
+    offset = st.session_state.get(prefix+'_offset',0)
+    try:
+        report = purchase_document_total_report({**filters,'offset':offset,'limit':200})
+    except (ValueError,requests.RequestException) as exc:
+        st.error(str(exc))
+        return
+    if offset and offset >= report['count']:
+        st.session_state[prefix+'_offset'] = max(0,((report['count']-1)//200)*200)
+        st.rerun()
+    a,b = st.columns(2)
+    a.multiselect('กรองแผนงาน (เว้นว่าง = ทุกแผน)',sorted(set(report['plans'])|set(plans)),accept_new_options=True,disabled=source_label=='ค่าใช้จ่ายส่วนกลาง',key=prefix+'_plans')
+    known_categories = ['purchase:'+k for k in PURCHASE_DOCUMENT_TYPES]+['expense:'+k for k in MONTHLY_EXPENSE_CATEGORIES]
+    category_options = set(known_categories)|set(report['categories'])|set(categories)
+    if filters['source'] != 'all':
+        category_options = {key for key in category_options if key.startswith(filters['source']+':')}
+    b.multiselect('ประเภทต้นทุน (เลือกได้หลายประเภท)',sorted(category_options),
+        format_func=purchase_document_total_category_label,key=prefix+'_categories')
+    if report.get('options_truncated'):
+        st.caption('ตัวเลือกมีมากกว่า 2,000 ชื่อ ใช้ช่องค้นหาเพื่อระบุแผนหรือประเภทที่ยังไม่ปรากฏในรายการ')
+    if plans:
+        st.info('กำลังดูเฉพาะแผนที่เลือก จึงไม่รวมค่าใช้จ่ายส่วนกลางที่ไม่ผูกแผน')
+    st.caption('PR แสดงยอดก่อน VAT | PR/PO อิงเดือนวันที่เอกสาร ส่วนกลางอิงเดือนค่าใช้จ่ายที่บันทึกไว้ | ยอด PO เป็นยอดสั่งซื้อ ไม่ใช่ยอดชำระเงินจริง')
+    t = report['totals']
+    a,b,c,d = st.columns(4)
+    a.metric('PR ขอซื้อ (แยกไว้)',purchase_report_money(t['pr_base'])+' บาท')
+    b.metric('PO รวม VAT',purchase_report_money(t['po_total'])+' บาท')
+    c.metric('ค่าใช้จ่ายส่วนกลาง',purchase_report_money(t['expense_total'])+' บาท')
+    d.metric('ยอดรวม (PO + ส่วนกลาง)',purchase_report_money(t['combined_total'])+' บาท')
+    st.markdown('#### สรุปแยกตาม'+group_label)
+    st.dataframe(pd.DataFrame(purchase_document_total_group_rows(report)),hide_index=True,use_container_width=True)
+    if len(report['groups']) != report['group_count']:
+        st.info('แสดงสรุปได้สูงสุด 5,000 กลุ่ม โปรดกรองให้แคบลง ยอดรวมด้านบนยังนับครบ')
+    st.markdown('#### รายละเอียดของยอด: '+detail_label)
+    st.caption('เลือกดูรายละเอียดเฉพาะ PR, PO หรือส่วนกลางได้ ยอดสรุปด้านบนยังแสดงยอดทั้งหมดตามตัวกรองหลัก')
+    st.dataframe(pd.DataFrame(purchase_document_total_detail_rows(report)),hide_index=True,use_container_width=True)
+    st.caption(f"แสดง {len(report['rows']):,} จาก {report['count']:,} แถวรายละเอียด | ยอดสรุปนับครบทุกหน้า | เอกสาร/รายการส่วนกลางตามตัวกรองหลัก {report['document_count']:,} ฉบับ/รายการ")
+    a,b = st.columns(2)
+    if a.button('หน้าก่อน',disabled=offset==0,key=prefix+'_prev'):
+        st.session_state[prefix+'_offset'] = max(0,offset-200)
+        st.rerun()
+    if b.button('หน้าถัดไป',disabled=offset+200>=report['count'],key=prefix+'_next'):
+        st.session_state[prefix+'_offset'] = offset+200
+        st.rerun()
+    full = report if offset==0 and len(report['rows'])==report['count'] else st.session_state.get(prefix+'_print')
+    if full and (full.get('revision')!=report['revision'] or full.get('count')!=report['count'] or full.get('group_count')!=report['group_count']):
+        st.session_state.pop(prefix+'_print',None)
+        full = None
+    if full and len(full['groups'])==full['group_count']:
+        render_purchase_document_total_print(full)
+    elif report['count']<=5000 and report['group_count']<=5000:
+        if st.button('เตรียมพิมพ์ทั้งหมดตามตัวกรอง',key=prefix+'_prepare_print'):
+            try:
+                full = purchase_document_total_report({**filters,'offset':0,'limit':5000})
+                build_purchase_document_total_print(full)
+                st.session_state[prefix+'_print'] = full
+                st.rerun()
+            except (ValueError,requests.RequestException) as exc:
+                st.error(str(exc))
+    else:
+        st.info('กรุณากรองให้เหลือไม่เกิน 5,000 แถว/กลุ่มก่อนพิมพ์ ยอดรวมด้านบนยังนับครบ')
+
 def render_purchase_cost_module():
     st.markdown("## 🛒 จัดซื้อและต้นทุนแผนงาน")
     st.caption("Purchasing & Project Cost Control — แยกข้อมูลต้นทุนออกจากคิว Production และ Step")
@@ -8684,7 +8892,11 @@ def render_purchase_cost_module():
             st.rerun()
 
     purchase_section = st.radio(
-        "เลือกส่วนงานจัดซื้อ", ["ต้นทุนแผนงาน", "ค่าใช้จ่ายประจำเดือน", *PURCHASE_REPORT_KINDS], horizontal=True, key="purchase_section_v1")
+        "เลือกส่วนงานจัดซื้อ", ["ต้นทุนแผนงาน", "สรุปต้นทุนทั้งหมด", "ค่าใช้จ่ายประจำเดือน", *PURCHASE_REPORT_KINDS], horizontal=True, key="purchase_section_v1")
+    if purchase_section == "สรุปต้นทุนทั้งหมด":
+        render_purchase_document_total_summary()
+        return
+
     if purchase_section == "ค่าใช้จ่ายประจำเดือน":
         render_monthly_expenses()
         return
