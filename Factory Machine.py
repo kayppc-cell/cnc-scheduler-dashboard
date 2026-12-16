@@ -741,6 +741,9 @@ def admin_dashboard_machine_transfer_allowed():
 def move_work_order_with_timing(job_id, source_machine, target_machine, rendered_progress,
                                 actor=None, reason="ย้ายเครื่อง", note="", origin="หน้าเครื่อง"):
     """ย้ายโดยยึด snapshot สด พร้อมแยกต้นทุนต้นทางและช่วงรอ Start ปลายทาง"""
+    actor = safe_str(actor).strip()
+    if not actor:
+        return False, "กรุณาระบุชื่อผู้ย้ายคิวก่อนบันทึก"
     if (not admin_dashboard_machine_transfer_allowed()
             and st.session_state.get("current_view") not in ("👷 โหมดหน้าเครื่อง", "🎓 โหมดฝึกหน้าเครื่อง")):
         return False, "ย้ายเครื่องได้จากโหมดหน้าเครื่อง หรือ Admin ในแดชบอร์ดเท่านั้น"
@@ -3375,6 +3378,9 @@ def build_work_order_queue_preview(machine_rows, waiting_order_ids):
 def reorder_waiting_queue(machine_name: str, source_job_id: int, target_job_id: int, move_job_ids=None,
                           actor=None, reason="ปรับลำดับการผลิต", note="", origin="หน้าเครื่อง") -> tuple[bool, str, list]:
     """สลับตำแหน่งคิวรอสองงานบนเครื่องเดียวกัน แล้วคำนวณลูกโซ่คิวรอใหม่ทั้งหมด"""
+    actor = safe_str(actor).strip()
+    if not actor:
+        return False, "กรุณาระบุชื่อผู้ย้ายคิวก่อนบันทึก", []
     source_job_id, target_job_id = safe_int(source_job_id), safe_int(target_job_id)
     if source_job_id <= 0 or target_job_id <= 0 or source_job_id == target_job_id:
         return False, "กรุณาเลือกคิวปลายทางคนละรายการ", []
