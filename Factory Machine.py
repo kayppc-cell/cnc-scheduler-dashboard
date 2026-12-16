@@ -738,7 +738,8 @@ def admin_dashboard_machine_transfer_allowed():
             and st.session_state.get("current_view") == "📊 แดชบอร์ดภาพรวมโรงงาน")
 
 
-def move_work_order_with_timing(job_id, source_machine, target_machine, rendered_progress):
+def move_work_order_with_timing(job_id, source_machine, target_machine, rendered_progress,
+                                actor=None, reason="ย้ายเครื่อง", note="", origin="หน้าเครื่อง"):
     """ย้ายโดยยึด snapshot สด พร้อมแยกต้นทุนต้นทางและช่วงรอ Start ปลายทาง"""
     if (not admin_dashboard_machine_transfer_allowed()
             and st.session_state.get("current_view") not in ("👷 โหมดหน้าเครื่อง", "🎓 โหมดฝึกหน้าเครื่อง")):
@@ -766,6 +767,10 @@ def move_work_order_with_timing(job_id, source_machine, target_machine, rendered
         for old, displayed in zip(latest["steps"], rendered_progress["steps"]):
             if any(not timing_value_matches(key, old.get(key), displayed.get(key)) for key in ("name", "started_at", "finished_at", "paused_seconds", "pending_pause_started_at")):
                 return False, "ข้อมูลเวลาหรือ Step เปลี่ยนแล้ว กรุณารีเฟรช"
+        source_queue = get_complete_job_response(endpoint, headers=get_supabase_headers(), params={"machine_name": f"eq.{source_machine}", "select": "*"}, timeout=8)
+        if source_queue.status_code != 200:
+            return False, "อ่านคิวเครื่องต้นทางไม่สำเร็จ"
+        source_positions = queue_movement_positions(source_queue.json())
         now_dt = get_bangkok_now().replace(tzinfo=None)
         if before.get("actual_start") and not latest["steps"][latest["current_index"]].get("started_at"):
             return False, "ไม่พบเวลาเริ่ม Step ปัจจุบัน กรุณาตรวจข้อมูลก่อนย้ายเครื่อง"
@@ -788,7 +793,13 @@ def move_work_order_with_timing(job_id, source_machine, target_machine, rendered
         latest["queue_rank"] = 1 + max((safe_int(production_schedule_metadata(item).get("queue_rank"), 0) for item in raw_target), default=0)
         payload = {"machine_name": target_machine, "status": "🟧 รอคิวผลิต", "actual_finish": None,
                    "hold_started_at": None, "ready_at": ready.strftime("%Y-%m-%d %H:%M:%S"), "step_progress": latest}
+        target_positions = queue_movement_positions(raw_target + [{**before, **payload}])
         persist_job_snapshot_updates(endpoint, [{"id": safe_int(job_id), "expected": before, "payload": payload}])
+        record_queue_movement("Move Machine", before, [{
+            "job_id": safe_int(job_id), "plan_code": before.get("plan_code"), "drawing_name": before.get("drawing_name"),
+            "from_machine": source_machine, "to_machine": target_machine,
+            "from_queue": source_positions.get(safe_int(job_id)), "to_queue": target_positions.get(safe_int(job_id)),
+            "role": "selected"}], actor, reason, note, origin)
         st.cache_data.clear()
         return True, ""
     except Exception as exc:
@@ -801,6 +812,7 @@ def render_admin_machine_transfer(jobs):
     with st.expander("🔁 ย้ายงานไปเครื่องอื่น — Admin เท่านั้น", expanded=False):
         if not st.checkbox("เปิดเครื่องมือย้ายเครื่อง", key="admin_machine_transfer_open"):
             return
+        render_pending_queue_movement_history("queue_history_retry_admin_transfer")
         receipt = st.session_state.get("admin_machine_transfer_receipt")
         if receipt:
             st.success(receipt["message"])
@@ -847,21 +859,20 @@ def render_admin_machine_transfer(jobs):
         with st.form(f"admin_machine_transfer_form_{job_id}_{source_machine}"):
             target = st.selectbox("เครื่องปลายทาง", [name for name in MACHINE_LIST if name != source_machine])
             reason = st.text_input("เหตุผลการย้าย *")
+            actor = queue_movement_actor_input(f"queue_actor_admin_transfer_{job_id}")
             confirmed = st.checkbox("ยืนยันเครื่องต้นทาง ปลายทาง และงานที่เลือกถูกต้อง")
             submitted = st.form_submit_button("ยืนยันย้ายเครื่องโดย Admin", type="primary", use_container_width=True)
         if not submitted:
             return
-        if not confirmed or not reason.strip():
-            st.warning("กรุณาระบุเหตุผลและติ๊กยืนยันก่อนย้ายเครื่อง")
+        if not confirmed or not reason.strip() or not actor:
+            st.warning("กรุณาระบุชื่อผู้ย้าย เหตุผล และติ๊กยืนยันก่อนย้ายเครื่อง")
             return
-        ok, error = move_work_order_with_timing(job_id, source_machine, target, progress)
+        ok, error = move_work_order_with_timing(job_id, source_machine, target, progress,
+            actor=actor, reason=reason.strip(), origin="แดชบอร์ด Admin")
         if not ok:
             st.error("ย้ายเครื่องไม่สำเร็จ: " + error)
             return
-        actor = safe_str(st.session_state.get("username"), "Admin")
-        event_saved = log_job_event(job_id, row.get("แผนงาน"), row.get("ชื่อ Drawing."), target, "Move Machine",
-            step_index + 1, step_name, reason=reason.strip(),
-            note=f"Admin {actor} ย้ายงานจาก {source_machine} ไป {target}", from_machine=source_machine, to_machine=target)
+        event_saved = st.session_state.get("queue_movement_last_saved", False)
         st.session_state["admin_machine_transfer_receipt"] = {
             "message": f"ย้ายแผน {row.get('แผนงาน')} / Drawing {row.get('ชื่อ Drawing.')} จาก {source_machine} ไป {target} แล้ว — รอ Start ที่เครื่องใหม่",
             "event_saved": event_saved}
@@ -2700,6 +2711,229 @@ def fetch_job_events(limit=300):
     except Exception:
         return pd.DataFrame()
 
+
+def queue_movement_actor_input(widget_key):
+    """ชื่อที่ผู้ทำรายการระบุ ไม่อ้างว่าเป็นตัวตนจากระบบล็อกอินร่วม"""
+    return st.text_input(
+        "ชื่อผู้ย้ายคิว *", value=st.session_state.get("queue_movement_actor_memory", ""),
+        max_chars=100, key=widget_key,
+        help="กรอกชื่อของผู้ทำรายการ ระบบจะจำชื่อที่บันทึกสำเร็จในรอบใช้งานนี้ เปลี่ยนชื่อเมื่อเปลี่ยนผู้ใช้งาน",
+    ).strip()
+
+
+def queue_movement_positions(raw_rows):
+    """เลขคิวทั้งเครื่องด้วยกฎเดียวกับใบจ่ายคิว รวมงานที่กำลังผลิต/พัก"""
+    rows = []
+    for raw in raw_rows:
+        if not any(word in safe_str(raw.get("status")) for word in ("รอคิว", "กำลังผลิต", "พักงาน", "รอวัสดุ")):
+            continue
+        rows.append({**raw, "ID": raw.get("id"), "สถานะงาน": raw.get("status"),
+                     "เริ่มจริง": raw.get("actual_start"), "วัน-เวลาขึ้นงาน": raw.get("ready_at")})
+    return {safe_int(row["ID"]): index for index, row in
+            enumerate(sorted(rows, key=get_production_queue_sort_key), 1)}
+
+
+def queue_movement_pending_key():
+    return "queue_movement_pending_training" if st.session_state.get("current_view") == "🎓 โหมดฝึกหน้าเครื่อง" else "queue_movement_pending"
+
+
+def queue_movement_metadata(note):
+    try:
+        value = json.loads(note) if isinstance(note, str) else note
+        if isinstance(value, dict) and value.get("tpc_queue_history") == 1 and isinstance(value.get("movements"), list):
+            return value
+    except (ValueError, TypeError):
+        pass
+    return {}
+
+
+def save_queue_movement_event(payload, check_existing=False):
+    """ส่งเฉพาะประวัติ ไม่มีการเรียกคำสั่งย้ายงาน และไม่ retry write อัตโนมัติ"""
+    try:
+        endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_job_events"
+        if check_existing:
+            response = requests.get(endpoint, headers=get_supabase_headers(), params={
+                "select": "id,note", "job_id": f"eq.{payload['job_id']}",
+                "event_type": "eq." + payload["event_type"], "event_at": "eq." + payload["event_at"],
+            }, timeout=8)
+            if response.status_code != 200 or not isinstance(response.json(), list):
+                return False
+            command_id = queue_movement_metadata(payload["note"]).get("command_id")
+            if any(queue_movement_metadata(row.get("note")).get("command_id") == command_id for row in response.json()):
+                return True
+        response = requests.post(endpoint, headers=get_supabase_headers(), json=payload, timeout=8)
+        if response.status_code not in (200, 201):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def record_queue_movement(event_type, raw_job, movements, actor, reason, note, origin, target_job_id=None):
+    """หนึ่ง event ต่อคำสั่ง เก็บทุกงานในกลุ่มพร้อมเลขคิวจาก snapshot ก่อน/หลังจริง"""
+    # งานถูกย้ายสำเร็จก่อนเรียกฟังก์ชันนี้ ความล้มเหลวของประวัติต้องไม่รายงานว่าย้ายล้มเหลว
+    try:
+        st.session_state["queue_movement_last_saved"] = True
+        if not movements:
+            return
+        actor = safe_str(actor).strip()[:100]
+        if actor:
+            st.session_state["queue_movement_actor_memory"] = actor
+        metadata = {"tpc_queue_history": 1, "command_id": str(uuid.uuid4()),
+                    "actor": actor or None, "actor_source": "self_reported" if actor else "unknown",
+                    "origin": origin, "target_job_id": target_job_id, "note": safe_str(note),
+                    "movements": movements}
+        first = next((row for row in movements if row.get("job_id") == safe_int(raw_job.get("id"))), movements[0])
+        payload = {"job_id": safe_int(raw_job.get("id")), "plan_code": safe_str(raw_job.get("plan_code"), "-"),
+                   "drawing_name": safe_str(raw_job.get("drawing_name"), "-"),
+                   "machine_name": first["to_machine"], "event_type": event_type,
+                   "step_index": None, "step_name": safe_str(raw_job.get("step_name")) or None,
+                   "reason": safe_str(reason) or None, "note": json.dumps(metadata, ensure_ascii=False),
+                   "from_machine": first["from_machine"], "to_machine": first["to_machine"],
+                   "event_at": get_bangkok_str()}
+        key = queue_movement_pending_key()
+        pending = dict(st.session_state.get(key, {}))
+        pending[metadata["command_id"]] = payload
+        st.session_state[key] = pending
+        saved = save_queue_movement_event(payload)
+        if saved:
+            pending.pop(metadata["command_id"], None)
+            st.session_state[key] = pending
+            fetch_job_events.clear()
+            fetch_queue_movement_history.clear()
+        st.session_state["queue_movement_last_saved"] = saved
+    except Exception:
+        st.session_state["queue_movement_last_saved"] = False
+
+
+def render_pending_queue_movement_history(widget_key):
+    key = queue_movement_pending_key()
+    pending = dict(st.session_state.get(key, {}))
+    if not pending:
+        return
+    st.warning(f"ย้ายงานแล้ว แต่ยังยืนยันการบันทึกประวัติไม่ได้ {len(pending)} ครั้ง กรุณาบันทึกประวัติซ้ำก่อนปิดหน้านี้ ไม่ต้องย้ายงานซ้ำ")
+    if st.button("บันทึกเฉพาะประวัติที่ค้างอีกครั้ง", key=widget_key):
+        for command_id, payload in list(pending.items()):
+            if save_queue_movement_event(payload, check_existing=True):
+                pending.pop(command_id, None)
+        st.session_state[key] = pending
+        fetch_job_events.clear()
+        fetch_queue_movement_history.clear()
+        if not pending:
+            st.success("บันทึกประวัติครบแล้ว โดยไม่ได้ย้ายงานซ้ำ")
+        else:
+            st.error("ยังบันทึกประวัติไม่ครบ กรุณาตรวจการเชื่อมต่อและตาราง cnc_job_events")
+
+
+@st.cache_data(ttl=10, max_entries=32, show_spinner=False)
+def fetch_queue_movement_history(start_date, end_date):
+    """กรองกิจกรรมย้ายบน server และอ่านให้ครบทุกหน้า ไม่ถูกกลบด้วย Start/Finish"""
+    try:
+        endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_job_events"
+        # ระบบเดิมเก็บตัวเลขนาฬิกาไทยใน event_at โดยไม่แปลง timezone (เหมือน log_job_event)
+        filters = {"event_type": 'in.("Swap Queue","Move Machine")',
+                   "event_at": "gte." + start_date + "T00:00:00",
+                   "and": "(event_at.lt." + end_date + "T00:00:00)"}
+        return read_all_job_rows(endpoint, get_supabase_headers(), filters), ""
+    except Exception as exc:
+        return [], "อ่านประวัติย้ายคิวไม่สำเร็จ: " + safe_str(exc)
+
+
+def build_queue_movement_history(events):
+    output, seen = [], set()
+    for event in events:
+        if event.get("event_type") not in ("Swap Queue", "Move Machine"):
+            continue
+        meta = queue_movement_metadata(event.get("note"))
+        command_id = meta.get("command_id")
+        if command_id and command_id in seen:
+            continue
+        if command_id:
+            seen.add(command_id)
+        movements = meta.get("movements") or [{
+            "job_id": event.get("job_id"), "plan_code": event.get("plan_code"),
+            "drawing_name": event.get("drawing_name"), "from_machine": event.get("from_machine") or event.get("machine_name"),
+            "to_machine": event.get("to_machine") or event.get("machine_name"),
+            "from_queue": None, "to_queue": None, "role": "legacy"}]
+        for move in movements:
+            if not isinstance(move, dict):
+                continue
+            def queue_label(value):
+                return str(safe_int(value, 0)) if safe_int(value, 0) > 0 else "ไม่ได้บันทึก"
+            kind = "ย้ายเครื่อง" if event.get("event_type") == "Move Machine" else "สลับลำดับคิว"
+            if move.get("role") == "shifted":
+                kind = "เลื่อนตามการจัดคิว"
+            output.append({"วันเวลา": parse_flexible_datetime(event.get("event_at")),
+                "ผู้ย้ายคิว": safe_str(meta.get("actor"), "ไม่ได้บันทึก") or "ไม่ได้บันทึก",
+                "รายการ": kind, "แผนงาน": safe_str(move.get("plan_code"), "-"),
+                "Drawing": safe_str(move.get("drawing_name"), "-"), "ID งาน": safe_int(move.get("job_id"), 0) or None,
+                "เครื่องเดิม": safe_str(move.get("from_machine"), "ไม่ได้บันทึก"),
+                "คิวเดิม": queue_label(move.get("from_queue")),
+                "เครื่องใหม่": safe_str(move.get("to_machine"), "ไม่ได้บันทึก"),
+                "คิวใหม่": queue_label(move.get("to_queue")),
+                "เหตุผล": safe_str(event.get("reason")), "หมายเหตุ": safe_str(meta.get("note")) if meta else safe_str(event.get("note")),
+                "ทำรายการจาก": safe_str(meta.get("origin"), "ไม่ได้บันทึก"),
+                "_command": command_id or "legacy:" + safe_str(event.get("id")),
+                "_shifted": move.get("role") == "shifted"})
+    return pd.DataFrame(output)
+
+
+def filter_queue_movement_history(frame, kinds, machines, plans, actors, search, include_shifted):
+    if frame.empty:
+        return frame.copy()
+    mask = pd.Series(True, index=frame.index)
+    if not include_shifted:
+        mask &= ~frame["_shifted"]
+    if kinds:
+        mask &= frame["รายการ"].isin(kinds)
+    if machines:
+        mask &= frame["เครื่องเดิม"].isin(machines) | frame["เครื่องใหม่"].isin(machines)
+    if plans:
+        mask &= frame["แผนงาน"].isin(plans)
+    if actors:
+        mask &= frame["ผู้ย้ายคิว"].isin(actors)
+    if search.strip():
+        text = frame[["Drawing", "แผนงาน", "ผู้ย้ายคิว", "เหตุผล", "หมายเหตุ", "ID งาน"]].astype(str).agg(" ".join, axis=1)
+        mask &= text.str.contains(search.strip(), case=False, regex=False)
+    return frame.loc[mask].sort_values("วันเวลา", ascending=False, kind="stable", na_position="last").copy()
+
+
+def render_queue_movement_history():
+    st.markdown("#### 🔀 ประวัติการย้ายคิวและผู้ย้าย")
+    st.caption("แสดงการสลับคิวหน้าเครื่อง การจัดคิวจากใบจ่ายคิว และการย้ายเครื่อง • ชื่อเป็นชื่อที่ผู้ทำรายการกรอก • ข้อมูลเก่าที่ไม่เคยเก็บจะแสดงว่าไม่ได้บันทึก")
+    render_pending_queue_movement_history("queue_history_retry_executive")
+    today = get_bangkok_now().date()
+    dates = st.date_input("ช่วงวันที่ย้ายคิว", value=(today - timedelta(days=6), today), format="DD/MM/YYYY", key="executive_queue_history_dates")
+    if not isinstance(dates, (tuple, list)) or len(dates) != 2:
+        st.info("เลือกวันที่เริ่มต้นและสิ้นสุดเพื่อดูประวัติ")
+        return
+    if st.button("รีเฟรชประวัติย้ายคิว", key="executive_queue_history_refresh"):
+        fetch_queue_movement_history.clear()
+    events, error = fetch_queue_movement_history(dates[0].isoformat(), (dates[1] + timedelta(days=1)).isoformat())
+    if error:
+        st.warning(error)
+        return
+    frame = build_queue_movement_history(events)
+    if frame.empty:
+        st.info("ไม่มีประวัติย้ายคิวในช่วงวันที่เลือก")
+        return
+    c1, c2, c3, c4 = st.columns(4)
+    kinds = c1.multiselect("ประเภทการย้าย", ["สลับลำดับคิว", "ย้ายเครื่อง", "เลื่อนตามการจัดคิว"], key="executive_queue_history_kinds")
+    machines = c2.multiselect("เครื่องจักร (ต้นทางหรือปลายทาง)", sorted(set(frame["เครื่องเดิม"]) | set(frame["เครื่องใหม่"])), key="executive_queue_history_machines")
+    plans = c3.multiselect("แผนงานที่ย้าย", sorted(frame["แผนงาน"].unique()), key="executive_queue_history_plans")
+    actors = c4.multiselect("ผู้ย้ายคิว", sorted(frame["ผู้ย้ายคิว"].unique()), key="executive_queue_history_actors")
+    search = st.text_input("ค้นหา Drawing / แผน / ผู้ย้าย / เหตุผล", key="executive_queue_history_search")
+    include_shifted = st.checkbox("แสดงงานอื่นที่เลื่อนตามการจัดคิวด้วย", key="executive_queue_history_include_shifted")
+    result = filter_queue_movement_history(frame, kinds, machines, plans, actors, search, include_shifted)
+    if result.empty:
+        st.info("ไม่พบรายการตามตัวกรอง")
+        return
+    st.caption(f"พบ {result['_command'].nunique()} ครั้งที่ย้าย • {len(result)} แถวงาน • เวลาไทย • เลขคิวรวมงานกำลังผลิต/พักบนเครื่อง")
+    display = result.drop(columns=["_command", "_shifted"])
+    display["วันเวลา"] = display["วันเวลา"].apply(lambda value: value.strftime("%d/%m/%Y %H:%M:%S") if value is not None and pd.notna(value) else "ไม่ได้บันทึก")
+    st.dataframe(display, hide_index=True, use_container_width=True, height=min(550, 40 + 35 * len(display)))
+
+
 def normalize_step_progress(raw_progress, step_name, status="", actual_start=None, actual_finish=None):
     """คืนโครงสร้างติดตาม Step ที่พร้อมใช้ และแปลงข้อมูลเก่าให้อัตโนมัติ"""
     progress = {}
@@ -3138,7 +3372,8 @@ def build_work_order_queue_preview(machine_rows, waiting_order_ids):
         for index, job_id in enumerate(full_order)
     ])
 
-def reorder_waiting_queue(machine_name: str, source_job_id: int, target_job_id: int, move_job_ids=None) -> tuple[bool, str, list]:
+def reorder_waiting_queue(machine_name: str, source_job_id: int, target_job_id: int, move_job_ids=None,
+                          actor=None, reason="ปรับลำดับการผลิต", note="", origin="หน้าเครื่อง") -> tuple[bool, str, list]:
     """สลับตำแหน่งคิวรอสองงานบนเครื่องเดียวกัน แล้วคำนวณลูกโซ่คิวรอใหม่ทั้งหมด"""
     source_job_id, target_job_id = safe_int(source_job_id), safe_int(target_job_id)
     if source_job_id <= 0 or target_job_id <= 0 or source_job_id == target_job_id:
@@ -3223,7 +3458,19 @@ def reorder_waiting_queue(machine_name: str, source_job_id: int, target_job_id: 
             operations.append({"id": job_id, "expected": originals[job_id], "payload": {
                 "ready_at": ready_dt.strftime("%Y-%m-%d %H:%M:%S"), "step_progress": metadata}})
         operations += [{"id": safe_int(row["id"]), "expected": originals[safe_int(row["id"])], "payload": {}} for row in active_rows]
+        before_positions = queue_movement_positions(originals.values())
+        after_rows = {job_id: dict(row) for job_id, row in originals.items()}
+        for operation in operations:
+            after_rows[operation["id"]].update(operation["payload"])
+        after_positions = queue_movement_positions(after_rows.values())
+        selected_ids = {safe_int(value) for value in move_job_ids} if move_job_ids is not None else {source_job_id}
+        movements = [{"job_id": job_id, "plan_code": originals[job_id].get("plan_code"),
+            "drawing_name": originals[job_id].get("drawing_name"), "from_machine": machine_name, "to_machine": machine_name,
+            "from_queue": before_positions.get(job_id), "to_queue": after_positions.get(job_id),
+            "role": "selected" if job_id in selected_ids else ("swap_peer" if move_job_ids is None and job_id == target_job_id else "shifted")}
+            for job_id in waiting_ids if before_positions.get(job_id) != after_positions.get(job_id)]
         persist_job_snapshot_updates(endpoint, operations)
+        record_queue_movement("Swap Queue", originals[source_job_id], movements, actor, reason, note, origin, target_job_id)
 
         st.cache_data.clear()
         return True, "", changed_rows
@@ -4116,6 +4363,8 @@ def render_machine_activity_dashboard(calc_df):
                       <div><b>แผน/Drawing:</b> {html.escape(safe_str(row.get('แผนงาน'), '-'))} · {html.escape(safe_str(row.get('ชื่อ Drawing.'), '-'))}</div>
                       <div style="color:#64748B;">{html.escape(note_text)}</div>
                     </div>""", unsafe_allow_html=True)
+
+        render_queue_movement_history()
 
         if events.empty:
             st.caption("ยังไม่มีประวัติกิจกรรม หรือยังไม่ได้รัน SQL สร้างตาราง cnc_job_events")
@@ -16343,6 +16592,8 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
         else:
             m_all_jobs = pd.DataFrame()
 
+        render_pending_queue_movement_history("queue_history_retry_shop")
+
         # Events are used only for paused jobs (pause reason and legacy Batch recovery).
         # Keep the existing reader/limit whenever they are needed; all commands still read fresh.
         operator_events = (fetch_job_events(1000) if not m_all_jobs.empty and
@@ -17318,6 +17569,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                     swap_note = st.text_input(
                                         "หมายเหตุ (ถ้ามี)", key=f"swap_queue_note_{target_id}"
                                     )
+                                    swap_actor = queue_movement_actor_input(f"queue_actor_shop_swap_{target_id}")
                                     confirm_swap = st.checkbox(
                                         "ยืนยันการสลับลำดับคิวและคำนวณเวลาลูกโซ่ใหม่",
                                         key=f"confirm_swap_queue_{target_id}"
@@ -17327,29 +17579,14 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                     )
 
                                 if swap_submitted:
-                                    if not confirm_swap:
-                                        st.warning("กรุณาติ๊กยืนยันก่อนสลับลำดับคิว")
+                                    if not confirm_swap or not swap_actor:
+                                        st.warning("กรุณาระบุชื่อผู้ย้ายและติ๊กยืนยันก่อนสลับลำดับคิว")
                                     else:
                                         swapped, swap_error, changed_rows = reorder_waiting_queue(
-                                            selected_m, target_id, swap_target_id
+                                            selected_m, target_id, swap_target_id,
+                                            actor=swap_actor, reason=swap_reason, note=swap_note.strip(), origin="หน้าเครื่อง"
                                         )
                                         if swapped:
-                                            event_note = (
-                                                f"สลับคิว {plan_code}/{drawing_code} กับ "
-                                                f"{selected_swap['plan_code']}/{selected_swap['drawing_name']}"
-                                            )
-                                            if swap_note.strip():
-                                                event_note += f" | {swap_note.strip()}"
-                                            log_job_event(
-                                                target_id, plan_code, drawing_code, selected_m, "Swap Queue",
-                                                current_step_index + 1, current_step_name,
-                                                reason=swap_reason, note=event_note
-                                            )
-                                            log_job_event(
-                                                swap_target_id, selected_swap["plan_code"],
-                                                selected_swap["drawing_name"], selected_m, "Swap Queue",
-                                                reason=swap_reason, note=event_note
-                                            )
                                             st.toast(
                                                 f"สลับคิวเรียบร้อย และคำนวณเวลาใหม่ {len(changed_rows)} คิว",
                                                 icon="🔀"
@@ -17372,6 +17609,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                     "เลือกเครื่องปลายทาง", transfer_options,
                                     key=f"transfer_machine_{target_id}"
                                 )
+                                transfer_actor = queue_movement_actor_input(f"queue_actor_shop_transfer_{target_id}")
                                 confirm_transfer = st.checkbox(
                                     "ยืนยันย้ายไปเครื่องที่เลือกด้านบน", key=f"confirm_transfer_{target_id}"
                                 )
@@ -17385,22 +17623,12 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                     use_container_width=True
                                 )
                             if transfer_submitted:
-                                if not confirm_transfer:
-                                    st.warning("กรุณาติ๊กยืนยันการย้ายเครื่องก่อน")
+                                if not confirm_transfer or not transfer_actor:
+                                    st.warning("กรุณาระบุชื่อผู้ย้ายและติ๊กยืนยันการย้ายเครื่องก่อน")
                                 else:
-                                    transfer_saved, transfer_error = move_work_order_with_timing(target_id, selected_m, transfer_machine, step_progress)
+                                    transfer_saved, transfer_error = move_work_order_with_timing(target_id, selected_m, transfer_machine, step_progress,
+                                        actor=transfer_actor, reason="ย้ายเครื่อง", origin="หน้าเครื่อง")
                                     if transfer_saved:
-                                        log_job_event(
-                                            target_id, plan_code, drawing_code, transfer_machine, "Move Machine",
-                                            current_step_index + 1, current_step_name,
-                                            reason="ย้ายเครื่อง",
-                                            note=(
-                                                f"ย้ายงานจาก {selected_m} ไป {transfer_machine}"
-                                                if is_step_waiting and not current_step_item.get("started_at")
-                                                else f"ย้าย Step ปัจจุบันและ Step ที่เหลือจาก {selected_m} ไป {transfer_machine}"
-                                            ),
-                                            from_machine=selected_m, to_machine=transfer_machine
-                                        )
                                         st.toast(f"ย้ายไป {transfer_machine} แล้ว กรุณา Start ต่อที่เครื่องใหม่", icon="🔁")
                                         st.rerun()
                                     else:
@@ -18679,6 +18907,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 @st.fragment
                 def render_work_order_queue_controls():
                     reset_work_order_queue_controls_if_requested()
+                    render_pending_queue_movement_history("queue_history_retry_work_order")
                     with st.expander("🔀 สลับคิวรอจากใบจ่ายคิวงานหน้าเครื่อง", expanded=False):
                         waiting_wo = df_wo_direct[df_wo_direct["สถานะงาน"].astype(str).str.contains("รอคิว", na=False)].copy()
                         swap_machines = sorted(waiting_wo.groupby("เลือกเครื่องจักร").size().loc[lambda counts: counts >= 2].index.tolist())
@@ -18727,13 +18956,13 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                                  "Drawing": st.column_config.TextColumn(width=300),
                                              })
                                 st.caption("คำนวณลูกโซ่ใหม่ทั้งกลุ่มคิวรอ โดยคงเวลาเริ่มกลุ่มเดิม กรุณาบันทึกตารางสั่งผลิตก่อนจัดคิว")
+                                swap_actor = queue_movement_actor_input("queue_actor_work_order")
                                 swap_confirm = st.checkbox("ยืนยันลำดับคิวตามตัวอย่างนี้", key=f"wo_swap_confirm_{swap_machine}_{swap_mode}_{selection_key}_{swap_target}")
-                                if st.button("🔀 บันทึกการจัดคิว", key="wo_swap_submit", disabled=not swap_confirm):
-                                    swapped, swap_error, changed_rows = reorder_waiting_queue(swap_machine, swap_sources[0], swap_target, move_job_ids=swap_sources if swap_mode != "สลับสองคิว" else None)
+                                if st.button("🔀 บันทึกการจัดคิว", key="wo_swap_submit", disabled=not swap_confirm or not swap_actor):
+                                    swapped, swap_error, changed_rows = reorder_waiting_queue(swap_machine, swap_sources[0], swap_target,
+                                        move_job_ids=swap_sources if swap_mode != "สลับสองคิว" else None,
+                                        actor=swap_actor, reason="ปรับลำดับการผลิต", note=swap_mode, origin="ใบจ่ายคิว")
                                     if swapped:
-                                        for job_id in swap_sources:
-                                            row = swap_map[job_id]
-                                            log_job_event(job_id, safe_str(row.get("แผนงาน")), safe_str(row.get("ชื่อ Drawing.")), swap_machine, "Swap Queue", reason="ปรับลำดับการผลิต", note=f"{swap_mode}: ID {swap_sources} ปลายทาง {swap_target} จากใบจ่ายคิว")
                                         st.session_state.pop("editor_cnc_jobs_grid_main", None)
                                         st.session_state["reset_work_order_queue_controls"] = True
                                         st.toast(f"จัดคิวเรียบร้อย และคำนวณเวลาใหม่ {len(changed_rows)} คิว", icon="🔀")
