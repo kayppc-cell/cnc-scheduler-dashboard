@@ -242,12 +242,16 @@ def filter_batch_jobs_by_plan(jobs, selected_plans=None):
     return jobs[jobs["แผนงาน"].fillna("").astype(str).str.strip().isin(plan_keys)].copy()
 
 def get_planned_minutes(row):
-    """คืนเวลาแผนรวมเป็นนาทีด้วยค่าเริ่มต้นมาตรฐานชุดเดียวทั้งระบบ"""
-    return max(0.0, (
-        safe_float(row.get("Setup (น.)"), DEFAULT_SETUP_MINUTES)
-        + safe_float(row.get("Basic (น.)"), DEFAULT_BASIC_MINUTES)
-        + safe_float(row.get("โปรแกรม (น.)"), DEFAULT_PROGRAM_MINUTES)
-    ))
+    """Read either display or database fields, including mixed-schema forecast frames."""
+    values=[]
+    for label,raw,default in [("Setup (น.)","setup_mins",DEFAULT_SETUP_MINUTES),
+                              ("Basic (น.)","basic_hrs",DEFAULT_BASIC_MINUTES),
+                              ("โปรแกรม (น.)","prog_hrs",DEFAULT_PROGRAM_MINUTES)]:
+        value=row.get(label)
+        if value is None or pd.isna(value) or safe_str(value) in ("", "None", "null", "nan"):
+            value=row.get(raw,default)
+        values.append(safe_float(value,default))
+    return max(0.0,sum(values))
 
 # =========================================================
 # 0. Timezone Helper (GMT+7) & Factory Shift Rules & Data Sanitizers
@@ -1090,15 +1094,14 @@ def get_production_queue_sort_key(row):
     return (priority, order_time if order_time is not None and not pd.isna(order_time) else pd.Timestamp.max, safe_int(production_schedule_metadata(row).get("queue_rank"), 2147483647), safe_int(row.get("ID")))
 
 def production_schedule_metadata(row):
-    raw = row.get("ติดตาม Step", row.get("step_progress"))
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str):
-        try:
-            value = json.loads(raw)
-            return value if isinstance(value, dict) else {}
-        except Exception:
-            return {}
+    """A NaN display alias from concat must not hide valid database Step metadata."""
+    for raw in (row.get("ติดตาม Step"),row.get("step_progress")):
+        if isinstance(raw,dict):return raw
+        if isinstance(raw,str):
+            try:
+                value=json.loads(raw)
+                if isinstance(value,dict):return value
+            except (ValueError,TypeError):pass
     return {}
 
 def production_not_before(row):
@@ -1124,137 +1127,312 @@ def production_waiting_anchor(row, machine_available, now):
         return max(now, anchor)
     return anchor
 
-def production_waiting_minutes(row, now):
-    """Resume stopped work from its recorded pause, without scheduling its completed work again."""
-    minutes = get_planned_minutes(row)
-    if "รอคิว" not in safe_str(row.get("สถานะงาน", row.get("status")), ""):
-        return minutes
-    started = first_valid_datetime(row.get("เริ่มจริง", row.get("actual_start")))
-    if started is None:
-        return minutes
+def production_work_progress(row, now):
+    """Elapsed work from real Step intervals; waiting between Steps is never machine work."""
     metadata = production_schedule_metadata(row)
     steps = metadata.get("steps")
-    current = {}
-    if isinstance(steps, list) and steps:
+    status = safe_str(row.get("สถานะงาน", row.get("status")))
+    waiting = "รอคิว" in status
+    held = "พักงาน" in status or "รอวัสดุ" in status
+    hold = first_valid_datetime(row.get("เริ่มพักจริง"), row.get("hold_started_at"))
+    started = first_valid_datetime(row.get("เริ่มจริง"), row.get("actual_start"))
+    if isinstance(steps, list) and any(isinstance(step, dict) and step.get("started_at") for step in steps):
         index = max(0, min(safe_int(metadata.get("current_index"), 0), len(steps)-1))
-        current = steps[index] if isinstance(steps[index], dict) else {}
-    stopped = first_valid_datetime(row.get("เริ่มพักจริง"), row.get("hold_started_at"), current.get("pending_pause_started_at"))
-    if stopped is None or not started <= stopped <= now:
-        return minutes
-    paused = max(0.0, safe_float(row.get("เวลาพักสะสม (วินาที)", row.get("paused_seconds")), 0.0))
-    return max(0.0, minutes-get_net_actual_work_seconds(started, stopped, paused)/60.0)
+        total, previous_end = 0.0, None
+        for number, step in enumerate(steps):
+            if not isinstance(step, dict):
+                return None, "โครงสร้างเวลา Step ไม่ครบ"
+            if step.get("timing_cancelled"):
+                continue
+            begin = first_valid_datetime(step.get("started_at"))
+            end = first_valid_datetime(step.get("finished_at"))
+            if begin is None:
+                if end is not None:
+                    return None, "พบ Finish Step ที่ไม่มี Start"
+                continue
+            if begin > now or (end is not None and (end < begin or end > now)):
+                return None, "เวลา Start/Finish Step อยู่ในอนาคตหรือสลับกัน"
+            if previous_end is not None and begin < previous_end:
+                return None, "ช่วงทำงานของ Step ซ้อนกัน"
+            if number < index and end is None:
+                return None, "Step ก่อนหน้ายังไม่มี Finish"
+            cutoff = end or now
+            if end is None:
+                stops = [value for value in (first_valid_datetime(step.get("pending_pause_started_at")), hold if number == index else None) if value is not None]
+                if any(value < begin or value > now for value in stops):
+                    return None, "เวลาเริ่มหยุด Step ไม่สัมพันธ์กับ Start"
+                if (waiting or held) and not stops:
+                    return None, "งานที่หยุดรอไม่มีเวลาเริ่มหยุด จึงยังแยกเวลารอออกจากเวลาผลิตไม่ได้"
+                if stops:
+                    cutoff = min(stops)
+            pause = safe_float(step.get("paused_seconds"), 0.0)
+            gross = get_work_seconds_between(begin, cutoff)
+            if pause < 0 or pause > gross + 0.001:
+                return None, "เวลาพัก Step มากกว่าช่วงทำงาน ต้องตรวจข้อมูลเวลา"
+            total += max(0.0, gross-pause)
+            previous_end = end or cutoff
+        return total, ""
+    if started is None:
+        return 0.0, ""
+    if started > now:
+        return None, "เวลาเริ่มจริงอยู่ในอนาคต"
+    if waiting or held:
+        if hold is None or not started <= hold <= now:
+            return None, "ข้อมูลเก่าไม่มีเวลาหยุดรอที่ยืนยันได้ ต้องตรวจเวลาเดิมก่อนประมาณงานที่เหลือ"
+        cutoff = hold
+    else:
+        cutoff = now
+    pause = safe_float(row.get("เวลาพักสะสม (วินาที)", row.get("paused_seconds")), 0.0)
+    gross = get_work_seconds_between(started, cutoff)
+    if pause < 0 or pause > gross + 0.001:
+        return None, "เวลาพักใบงานมากกว่าช่วงทำงาน ต้องตรวจข้อมูลเวลา"
+    return max(0.0, gross-pause), ""
+
+
+def production_remaining_signature(row):
+    metadata = production_schedule_metadata(row)
+    steps = metadata.get("steps")
+    text = safe_str(row.get("ขั้นตอน (Step)")) or safe_str(row.get("step_name"))
+    route = [normalize_filter_key(name) for name in re.split(r"\s*→\s*|[\r\n]+", text) if name.strip()]
+    if not route and isinstance(steps, list):
+        route = [normalize_filter_key(step.get("name")) for step in steps if isinstance(step, dict)]
+    return hashlib.sha256(json.dumps([route, get_planned_minutes(row)], ensure_ascii=False).encode()).hexdigest()
+
+
+def production_remaining_work(row, now):
+    used, issue = production_work_progress(row, now)
+    if issue:
+        return None, issue
+    metadata = production_schedule_metadata(row)
+    estimates = metadata.get("remaining_work_estimates", [])
+    latest = estimates[-1] if isinstance(estimates, list) and estimates and isinstance(estimates[-1], dict) else None
+    if latest and latest.get("signature") == production_remaining_signature(row):
+        anchor = first_valid_datetime(latest.get("assessed_at"))
+        minutes = safe_float(latest.get("minutes"), -1.0)
+        baseline = safe_float(latest.get("work_seconds_at_assessment"), -1.0)
+        if anchor is None or anchor > now or minutes <= 0 or baseline < 0 or used < baseline-0.001:
+            return None, "ข้อมูลประเมินเวลาคงเหลือไม่สัมพันธ์กับเวลาทำงาน ต้องประเมินใหม่"
+        remaining = minutes - max(0.0, used-baseline)/60.0
+    else:
+        remaining = get_planned_minutes(row) - used/60.0
+    if remaining <= 0.000001:
+        return None, "เวลาแผนหมดแล้วแต่งานยังไม่ Finish — กรุณาระบุเวลาคงเหลือ"
+    return remaining, ""
+
+
+def sort_production_forecast(frame):
+    """Display the scheduler's order; never re-sort computed timestamps as raw priorities."""
+    result = frame.copy()
+    if result.empty:
+        return result
+    def key(row):
+        position = safe_int(row.get("_queue_position"), 0)
+        return (safe_str(row.get("เลือกเครื่องจักร")), 0, position) if position > 0 else (safe_str(row.get("เลือกเครื่องจักร")), 1) + get_production_queue_sort_key(row)
+    result["_forecast_order"] = result.apply(key, axis=1)
+    return result.sort_values("_forecast_order", kind="stable").drop(columns="_forecast_order").reset_index(drop=True)
+
+
+def production_overdue_reference(row):
+    return first_valid_datetime(row.get("_plan_finish"), row.get("_chain_finish"))
+
+
+def render_production_forecast_issues(frame):
+    if not isinstance(frame, pd.DataFrame) or frame.empty or "_schedule_issue" not in frame:
+        return
+    issues = frame[frame["_schedule_issue"].fillna("").astype(str).ne("")]
+    if not issues.empty:
+        direct = issues[~issues["_schedule_issue"].str.startswith(("รอเวลาคงเหลือ/", "ยังไม่ยืนยันเวลาจบ Process"))]
+        st.warning(f"มี {len(direct)} งานที่ต้องตรวจเวลา/ระบุเวลาคงเหลือโดยตรง และรวมคิวที่ได้รับผลกระทบ {len(issues)} งาน ตารางจะเว้นเวลาที่คำนวณต่อไม่ได้ไว้")
+        if not direct.empty:
+            with st.expander("ดูงานที่ต้องตรวจเวลา/ระบุเวลาคงเหลือ", expanded=False):
+                columns = [column for column in ["ID", "เลือกเครื่องจักร", "แผนงาน", "ชื่อ Drawing.", "สถานะงาน", "_schedule_issue"] if column in direct]
+                st.dataframe(direct[columns].rename(columns={"_schedule_issue":"สิ่งที่ต้องตรวจ"}), hide_index=True, use_container_width=True)
+
+
+def prepare_remaining_work_estimate(raw_job, minutes, actor, reason, now):
+    import math
+    minutes = float(minutes)
+    if not math.isfinite(minutes) or not 0 < minutes <= 10000000:
+        raise ValueError("เวลาคงเหลือต้องมากกว่า 0 และไม่เกิน 10,000,000 นาที")
+    if not safe_str(actor) or not safe_str(reason):
+        raise ValueError("กรุณาระบุชื่อผู้ประเมินและเหตุผล")
+    if not any(word in safe_str(raw_job.get("status")) for word in ("รอคิว", "กำลังผลิต", "พักงาน", "รอวัสดุ")):
+        raise ValueError("งานเสร็จหรือเปลี่ยนสถานะแล้ว กรุณารีเฟรช")
+    used, issue = production_work_progress(raw_job, now)
+    if issue:
+        raise ValueError(issue)
+    metadata = json.loads(json.dumps(production_schedule_metadata(raw_job)))
+    history = metadata.get("remaining_work_estimates", [])
+    if not isinstance(history, list):
+        raise ValueError("ประวัติการประเมินไม่ถูกต้อง กรุณาตรวจข้อมูล")
+    history.append({"minutes": minutes, "assessed_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "actor": safe_str(actor), "reason": safe_str(reason), "work_seconds_at_assessment": used,
+        "signature": production_remaining_signature(raw_job)})
+    metadata["remaining_work_estimates"] = history
+    return {"step_progress": metadata}
+
+
+def production_displayed_expected(row):
+    mapping = {"machine_name":"เลือกเครื่องจักร", "status":"สถานะงาน", "ready_at":"วัน-เวลาขึ้นงาน",
+        "actual_start":"เริ่มจริง", "actual_finish":"เสร็จจริง", "hold_started_at":"เริ่มพักจริง",
+        "paused_seconds":"เวลาพักสะสม (วินาที)", "step_progress":"ติดตาม Step", "step_name":"ขั้นตอน (Step)",
+        "setup_mins":"Setup (น.)", "basic_hrs":"Basic (น.)", "prog_hrs":"โปรแกรม (น.)",
+        "plan_code":"แผนงาน", "drawing_name":"ชื่อ Drawing.", "qty":"จำนวน", "material":"วัสดุ", "job_type":"ประเภทงาน"}
+    # ready_at in a forecast is a projection; compare only the actual timing/state snapshot.
+    return {raw: row.get(label, row.get(raw)) for raw, label in mapping.items()
+            if raw != "ready_at" and (label in row or raw in row)}
+
+
+def production_snapshot_matches(latest, displayed):
+    expected = production_displayed_expected(displayed)
+    optional = {"qty", "material", "job_type"}
+    return bool(expected) and all(timing_value_matches(key, latest.get(key), value)
+        for key, value in expected.items() if key not in optional or key in latest)
+
+
+def prepare_production_timing_operation(job_id, payload, displayed):
+    endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_jobs"
+    response = requests.get(endpoint, headers=get_supabase_headers(), params={"id": f"eq.{safe_int(job_id)}", "select":"*"}, timeout=8)
+    rows = response.json() if response.status_code == 200 else []
+    expected = production_displayed_expected(displayed)
+    if len(rows) != 1 or not expected:
+        raise ValueError("อ่านข้อมูลใบงานก่อนบันทึกไม่สำเร็จ")
+    latest = rows[0]
+    if not production_snapshot_matches(latest, displayed):
+        raise ValueError(f"สถานะหรือเวลาของ ID {job_id} เปลี่ยนแล้ว กรุณารีเฟรช ยังไม่บันทึก")
+    if "qty" in payload and "qty" not in latest:
+        payload = {key:value for key,value in payload.items() if key != "qty"}
+    return {"id": safe_int(job_id), "expected": latest, "payload": payload}
+
+
+def update_production_timing_job(job_id, payload, displayed, clear_cache=True):
+    """Reject stale controls before writing; a 200 response with no row is not success."""
+    try:
+        endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_jobs"
+        operation = prepare_production_timing_operation(job_id, payload, displayed)
+        persist_job_snapshot_updates(endpoint, [operation])
+        if clear_cache:
+            st.cache_data.clear()
+        return True
+    except Exception:
+        return False
+
+
+def render_remaining_work_editor(row):
+    job_id = safe_int(row.get("ID"), 0)
+    issue = safe_str(row.get("_schedule_issue"))
+    if issue:
+        st.warning(issue)
+    with st.expander("⏱️ ระบุเวลางานที่เหลือสำหรับวางแผน", expanded=bool(issue and "เวลาแผนหมด" in issue)):
+        st.caption("กรอกเวลาที่คาดว่าจะใช้ทำงานที่เหลือทั้งหมดนับจากตอนนี้ รวม Step ที่ยังไม่จบ ระบบเก็บเวลาแผนเดิมและ Start/Finish จริงไว้ พร้อมประวัติผู้ประเมิน")
+        with st.form(f"remaining_work_form_{job_id}"):
+            minutes = st.number_input("เวลางานที่เหลือ (นาที) *", min_value=0.0, max_value=10000000.0, value=0.0, step=5.0, key=f"remaining_work_minutes_{job_id}")
+            actor = st.text_input("ชื่อผู้ประเมิน *", value=st.session_state.get("queue_movement_actor_memory", ""), key=f"remaining_work_actor_{job_id}").strip()
+            reason = st.text_input("เหตุผลการประเมิน *", key=f"remaining_work_reason_{job_id}").strip()
+            confirmed = st.checkbox("ยืนยันว่าเป็นเวลาของงานที่ยังเหลือ ไม่ใช่เวลาที่ทำไปแล้ว", key=f"remaining_work_confirm_{job_id}")
+            submitted = st.form_submit_button("บันทึกเวลาคงเหลือและคำนวณคิวใหม่", type="primary")
+        if submitted:
+            if not confirmed or not actor or not reason or minutes <= 0:
+                st.warning("กรอกเวลามากกว่า 0 ชื่อผู้ประเมิน เหตุผล และติ๊กยืนยันก่อนบันทึก")
+                return
+            try:
+                endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_jobs"
+                response = requests.get(endpoint, headers=get_supabase_headers(), params={"id": f"eq.{job_id}", "select":"*"}, timeout=8)
+                rows = response.json() if response.status_code == 200 else []
+                if len(rows) != 1 or not production_snapshot_matches(rows[0], row):
+                    raise ValueError("สถานะหรือ Step เปลี่ยนแล้ว กรุณารีเฟรชก่อนประเมิน")
+                payload = prepare_remaining_work_estimate(rows[0], minutes, actor, reason, get_bangkok_now().replace(tzinfo=None))
+                persist_job_snapshot_updates(endpoint, [{"id":job_id,"expected":rows[0],"payload":payload}])
+                st.session_state["queue_movement_actor_memory"] = actor
+                st.cache_data.clear()
+                st.success("บันทึกเวลาคงเหลือแล้ว เก็บเวลาเริ่ม/จบเดิมไว้ครบ")
+                st.rerun()
+            except Exception as exc:
+                st.error("ยังไม่บันทึกเวลาคงเหลือ: " + safe_str(exc))
+
+
+def production_waiting_minutes(row, now):
+    """None means an unfinished operation needs an estimate; zero must not mean Finish."""
+    return production_remaining_work(row, now)[0]
 
 def calculate_machine_chain_legacy(source_df, active_only=True, preserve_input_order=False, as_of=None):
-    """คำนวณลูกโซ่ Production จากกฎกลางชุดเดียวของทั้งระบบ
-
-    กฎหลัก:
-    - งานกำลังผลิต/พักงานยึด ``เริ่มจริง``; ใช้ ready_at เป็น fallback เฉพาะข้อมูลเก่าที่เวลาเริ่มจริงหาย
-    - งานรอคิวต่อจากเวลาจบล่าสุดของเครื่อง และไม่ใช้ ready_at รอบเก่ามาขวาง
-    - Batch หลายงานที่เริ่มแล้วคงเวลาเริ่มจริงของแต่ละงาน; คิวรอต่อจากงานที่จบช้าที่สุด
-    - เวลาจบที่แสดงของงานกำลังผลิตยังเป็นเวลาจบตามแผน; หากเลยแผนแล้ว ใช้เวลาปัจจุบัน
-      เฉพาะเป็นจุดว่างของเครื่องสำหรับคำนวณคิวถัดไป ห้ามเขียนทับเวลาจบตามแผน
-    - Baseline ไม่ถูกนำมาเปลี่ยนเวลาลูกโซ่สด
-    """
+    """One machine forecast, retaining actual times and explicit unknown completion times."""
     jobs = source_df.copy() if isinstance(source_df, pd.DataFrame) else pd.DataFrame()
-    if jobs.empty:
-        jobs["_chain_start"] = pd.Series(dtype="datetime64[ns]")
-        jobs["_chain_finish"] = pd.Series(dtype="datetime64[ns]")
-        return jobs
-
-    defaults = {
-        "ID": 0, "เลือกเครื่องจักร": "", "สถานะงาน": "🟧 รอคิวผลิต",
-        "วัน-เวลาขึ้นงาน": None, "เริ่มจริง": None,
-        "Setup (น.)": DEFAULT_SETUP_MINUTES,
-        "Basic (น.)": DEFAULT_BASIC_MINUTES,
-        "โปรแกรม (น.)": DEFAULT_PROGRAM_MINUTES,
-    }
-    for column_name, default_value in defaults.items():
-        if column_name not in jobs.columns:
-            jobs[column_name] = default_value
-
+    defaults = {"ID":0,"เลือกเครื่องจักร":"","สถานะงาน":"🟧 รอคิวผลิต", "วัน-เวลาขึ้นงาน":None,"เริ่มจริง":None,
+        "Setup (น.)":DEFAULT_SETUP_MINUTES,"Basic (น.)":DEFAULT_BASIC_MINUTES,"โปรแกรม (น.)":DEFAULT_PROGRAM_MINUTES}
+    for key, value in defaults.items():
+        if key not in jobs:
+            jobs[key] = value
     if active_only:
-        active_mask = jobs["สถานะงาน"].astype(str).str.contains(
-            "กำลังผลิต|รอคิว|พักงาน|รอวัสดุ", regex=True, na=False
-        )
-        jobs = jobs[active_mask].copy()
+        jobs = jobs[jobs["สถานะงาน"].astype(str).str.contains("กำลังผลิต|รอคิว|พักงาน|รอวัสดุ", regex=True, na=False)].copy()
     if jobs.empty:
-        jobs["_chain_start"] = pd.Series(dtype="datetime64[ns]")
-        jobs["_chain_finish"] = pd.Series(dtype="datetime64[ns]")
+        for key in ("_chain_start","_chain_finish","_plan_finish"):
+            jobs[key] = pd.Series(dtype="datetime64[ns]")
+        jobs["_queue_position"] = pd.Series(dtype=int)
+        jobs["_schedule_issue"] = pd.Series(dtype=str)
         return jobs
-
     jobs["_chain_input_order"] = range(len(jobs))
-
-    def chain_priority(row):
-        return get_production_queue_sort_key(row)[:2]
-
-    priorities = jobs.apply(chain_priority, axis=1)
-    jobs["_chain_priority"] = priorities.map(lambda value: value[0])
-    jobs["_chain_order_time"] = priorities.map(lambda value: value[1])
-    jobs["_chain_queue_rank"] = jobs.apply(lambda row: get_production_queue_sort_key(row)[2], axis=1)
-    sort_columns = ["เลือกเครื่องจักร", "_chain_priority"]
-    if preserve_input_order:
-        sort_columns += ["_chain_input_order"]
-    else:
-        sort_columns += ["_chain_order_time", "_chain_queue_rank", "ID"]
-    jobs = jobs.sort_values(sort_columns, kind="stable", na_position="last").reset_index(drop=True)
-
-    now_dt = as_of or get_bangkok_now().replace(tzinfo=None)
-    effective = next((day for day, _ in reversed(calendar_changes()) if day <= now_dt.date()), None)
-    effective_at = datetime.combine(effective, dtime()) if effective else None
-    machine_available = {}
-    chain_starts, chain_finishes = [], []
+    keys = jobs.apply(get_production_queue_sort_key, axis=1)
+    jobs["_chain_priority"] = keys.map(lambda value:value[0])
+    jobs["_chain_order_time"] = keys.map(lambda value:value[1])
+    jobs["_chain_queue_rank"] = keys.map(lambda value:value[2])
+    columns = ["เลือกเครื่องจักร","_chain_priority"] + (["_chain_input_order"] if preserve_input_order else ["_chain_order_time","_chain_queue_rank","ID"])
+    jobs = jobs.sort_values(columns, kind="stable", na_position="last").reset_index(drop=True)
+    now = as_of or get_bangkok_now().replace(tzinfo=None)
+    effective = next((day for day,_ in reversed(calendar_changes()) if day <= now.date()), None)
+    machine_available, blocked = {}, {}
+    starts, finishes, issues, remaining_values, nominal_finishes = [], [], [], [], []
     for _, row in jobs.iterrows():
-        machine_name = safe_str(row.get("เลือกเครื่องจักร"), "")
-        status_value = safe_str(row.get("สถานะงาน"), "")
-        is_live = "กำลังผลิต" in status_value or "พักงาน" in status_value or "รอวัสดุ" in status_value
-        actual_start = parse_flexible_datetime(row.get("เริ่มจริง")) if is_live else None
-        ready_start = parse_flexible_datetime(row.get("วัน-เวลาขึ้นงาน"))
-
-        if is_live and actual_start is not None and not pd.isna(actual_start):
-            start_dt = get_next_valid_work_time(actual_start)
-        elif is_live and ready_start is not None and not pd.isna(ready_start):
-            # fallback สำหรับข้อมูลเก่าที่สถานะเริ่มแล้วแต่ actual_start หายเท่านั้น
-            start_dt = get_next_valid_work_time(ready_start)
+        machine, status = safe_str(row.get("เลือกเครื่องจักร")), safe_str(row.get("สถานะงาน"))
+        if "เสร็จสิ้น" in status:
+            starts.append(first_valid_datetime(row.get("เริ่มจริง")))
+            finishes.append(first_valid_datetime(row.get("เสร็จจริง")))
+            issues.append("");remaining_values.append(0.0);nominal_finishes.append(None)
+            continue
+        live = any(word in status for word in ("กำลังผลิต","พักงาน","รอวัสดุ"))
+        actual = first_valid_datetime(row.get("เริ่มจริง")) if live else None
+        ready = first_valid_datetime(row.get("วัน-เวลาขึ้นงาน"))
+        remaining, issue = production_remaining_work(row, now)
+        nominal_finish = None
+        if live:
+            begin = actual or ready
+            start = get_next_valid_work_time(begin) if begin is not None else None
+            if actual is None:
+                issue = "งานกำลังทำไม่มีเวลาเริ่มจริง ต้องตรวจข้อมูล"
+            if start is not None:
+                # Nominal due time remains available for red overdue indicators, separately from the forecast.
+                pause = max(0.0, safe_float(row.get("เวลาพักสะสม (วินาที)"), 0.0))
+                _, nominal_finish = add_work_time_with_shift(start, get_planned_minutes(row)/60.0 + pause/3600.0)
+            finish = None
+            if not issue and start is not None and remaining is not None:
+                _, finish = add_work_time_with_shift(max(now, start), remaining/60.0)
         else:
-            anchor = production_waiting_anchor(row, machine_available.get(machine_name), now_dt)
-            if anchor is None or pd.isna(anchor) or anchor.year < 2020:
-                chain_starts.append(None)
-                chain_finishes.append(None)
-                machine_available.setdefault(machine_name, None)
-                continue
-            start_dt = get_next_valid_work_time(anchor)
-
-        if effective_at and "รอคิว" in status_value:
-            start_dt = get_next_valid_work_time(max(start_dt, effective_at))
-        if not is_live:
-            not_before = production_not_before(row)
-            if not_before is not None:
-                start_dt = get_next_valid_work_time(max(start_dt, not_before))
-        duration_minutes = get_planned_minutes(row) if is_live else production_waiting_minutes(row, now_dt)
-        _, finish_dt = add_work_time_with_shift(start_dt, duration_minutes / 60.0)
-        if is_live and actual_start is not None and not pd.isna(actual_start):
-            paused = max(0.0, safe_float(row.get("เวลาพักสะสม (วินาที)"), 0.0))
-            hold = first_valid_datetime(row.get("เริ่มพักจริง"), row.get("hold_started_at"))
-            if hold is not None:
-                paused += get_work_seconds_between(max(hold, actual_start), now_dt)
-            remaining = max(0.0, get_planned_minutes(row) * 60 - get_net_actual_work_seconds(actual_start, now_dt, paused))
-            # Closed pauses remain part of the planned finish even when no calendar change exists.
-            _, finish_dt = add_work_time_with_shift(start_dt, get_planned_minutes(row) / 60.0 + paused / 3600.0)
-            if remaining > 0:
-                _, finish_dt = add_work_time_with_shift(max(now_dt, start_dt), remaining / 3600)
-        # แยก "เวลาจบตามแผนของแถว" ออกจาก "เวลาที่เครื่องพร้อมรับคิวถัดไป"
-        # งานที่ยังรันและเลยแผนแล้วต้องไม่แสดงเวลาปัจจุบันเป็นเวลาจบตามแผน
-        availability_finish = max(finish_dt, now_dt) if is_live else finish_dt
-        previous_finish = machine_available.get(machine_name)
-        machine_available[machine_name] = (
-            max(previous_finish, availability_finish) if previous_finish is not None else availability_finish
-        )
-        chain_starts.append(start_dt)
-        chain_finishes.append(finish_dt)
-
-    jobs["_chain_start"] = chain_starts
-    jobs["_chain_finish"] = chain_finishes
-    return jobs.drop(columns=["_chain_priority", "_chain_order_time", "_chain_queue_rank", "_chain_input_order"], errors="ignore")
+            start, finish = None, None
+            if blocked.get(machine):
+                issue = issue or "รอเวลาคงเหลือ/ตรวจเวลาของคิวก่อนหน้าในเครื่องนี้"
+            else:
+                anchor = production_waiting_anchor(row, machine_available.get(machine), now)
+                if anchor is None or pd.isna(anchor) or anchor.year < 2020:
+                    issue = issue or "ยังไม่มีกำหนดเริ่มคิวที่ยืนยันได้"
+                else:
+                    if effective:
+                        anchor = max(anchor, datetime.combine(effective, dtime()))
+                    release = production_not_before(row)
+                    if release is not None:
+                        anchor = max(anchor, release)
+                    start = get_next_valid_work_time(anchor)
+                    if not issue and remaining is not None:
+                        _, finish = add_work_time_with_shift(start, remaining/60.0)
+        if finish is None:
+            blocked[machine] = True
+        else:
+            machine_available[machine] = max(machine_available.get(machine, finish), finish)
+        starts.append(start);finishes.append(finish);issues.append(issue)
+        remaining_values.append(remaining);nominal_finishes.append(nominal_finish)
+    jobs["_chain_start"],jobs["_chain_finish"] = starts,finishes
+    jobs["_plan_finish"],jobs["_schedule_issue"],jobs["_remaining_minutes"] = nominal_finishes,issues,remaining_values
+    jobs["_queue_position"] = jobs.groupby("เลือกเครื่องจักร",sort=False).cumcount()+1
+    return jobs.drop(columns=["_chain_input_order","_chain_priority","_chain_order_time","_chain_queue_rank"],errors="ignore")
 
 def flow_previous_job_id(row):
     return safe_int(production_schedule_metadata(row).get("flow_previous_job_id"), 0)
@@ -1419,120 +1597,98 @@ def flow_process_label(row, completion_by_id=None):
 
 
 def calculate_production_chain(source_df, active_only=True, preserve_input_order=False, as_of=None):
-    """One forecast for machine order AND cross-machine route dependencies."""
-    if not isinstance(source_df, pd.DataFrame) or source_df.empty:
-        return calculate_machine_chain_legacy(source_df, active_only, preserve_input_order, as_of)
-    if source_df.get("เลือกเครื่องจักร", pd.Series(dtype=str)).astype(str).str.startswith("TRAINING-").all():
-        return calculate_machine_chain_legacy(source_df, active_only, preserve_input_order, as_of)
-    snapshot = st.session_state.get("_tpc_flow_jobs_snapshot")
-    scope = source_df.copy()
-    scope["_flow_return"] = True
-    scope["_flow_input"] = range(len(scope))
-    base = snapshot.copy() if isinstance(snapshot, pd.DataFrame) and not snapshot.empty else source_df.iloc[0:0].copy()
-    selected_ids = {safe_int(value, 0) for value in scope.get("ID", []) if safe_int(value, 0)>0}
-    if not base.empty:
-        base = base[~base["ID"].apply(safe_int).isin(selected_ids)].copy()
-    base["_flow_return"] = False
-    base["_flow_input"] = range(len(scope), len(scope)+len(base))
-    jobs = pd.concat([base, scope], ignore_index=True)
-    job_records = jobs.to_dict("records")
-    if not any(flow_previous_job_id(row) for row in job_records):
-        result = calculate_machine_chain_legacy(jobs, active_only, preserve_input_order, as_of)
-        return result[result["_flow_return"]].drop(columns=["_flow_return", "_flow_input"], errors="ignore").reset_index(drop=True)
+    """One forecast and dispatch order shared by every view, with dependency uncertainty propagated."""
     now = as_of or get_bangkok_now().replace(tzinfo=None)
-    active_mask = jobs["สถานะงาน"].astype(str).str.contains("กำลังผลิต|รอคิว|พักงาน|รอวัสดุ", regex=True, na=False)
-    active = jobs[active_mask].copy()
-    rows = {}
-    selected_keys = []
-    completed = {}
-    for index, row in enumerate(job_records):
-        key = safe_int(row.get("ID"), 0) or -(index+1)
-        if active_mask.iloc[index]:
-            rows[key] = row.copy()
-            if row["_flow_return"]:
-                selected_keys.append(key)
+    if not isinstance(source_df,pd.DataFrame) or source_df.empty:
+        return calculate_machine_chain_legacy(source_df,active_only,preserve_input_order,now)
+    if source_df.get("เลือกเครื่องจักร",pd.Series(dtype=str)).astype(str).str.startswith("TRAINING-").all():
+        return calculate_machine_chain_legacy(source_df,active_only,preserve_input_order,now)
+    snapshot = st.session_state.get("_tpc_flow_jobs_snapshot")
+    scope=source_df.copy();scope["_flow_return"]=True;scope["_flow_input"]=range(len(scope))
+    base=snapshot.copy() if isinstance(snapshot,pd.DataFrame) and not snapshot.empty else source_df.iloc[0:0].copy()
+    selected_ids={safe_int(value,0) for value in scope.get("ID",[]) if safe_int(value,0)>0}
+    if not base.empty:base=base[~base["ID"].apply(safe_int).isin(selected_ids)].copy()
+    base["_flow_return"]=False;base["_flow_input"]=range(len(scope),len(scope)+len(base))
+    jobs=pd.concat([base,scope],ignore_index=True)
+    records=jobs.to_dict("records")
+    if not any(flow_previous_job_id(row) for row in records):
+        result=calculate_machine_chain_legacy(jobs,active_only,preserve_input_order,now)
+        return result[result["_flow_return"]].drop(columns=["_flow_return","_flow_input"],errors="ignore").reset_index(drop=True)
+    active=jobs["สถานะงาน"].astype(str).str.contains("กำลังผลิต|รอคิว|พักงาน|รอวัสดุ",regex=True,na=False)
+    rows,selected,completed={},[],{}
+    for index,row in enumerate(records):
+        key=safe_int(row.get("ID"),0) or -(index+1)
+        if active.iloc[index]:
+            rows[key]=row.copy()
+            if row["_flow_return"]:selected.append(key)
         elif "เสร็จสิ้น" in safe_str(row.get("สถานะงาน")):
-            finished = first_valid_datetime(row.get("เสร็จจริง"))
-            if finished is not None:
-                completed[key] = finished
-    # Immutable inputs: parse queue keys and predecessor IDs once per calculation.
-    queue_keys = {}
-    for key, row in rows.items():
-        order = get_production_queue_sort_key(row)
-        queue_keys[key] = (order[0], row["_flow_input"]) if preserve_input_order else order
-    predecessors = {key: flow_previous_job_id(row) for key, row in rows.items()}
-    label_completion = {}
-    if isinstance(snapshot, pd.DataFrame) and not snapshot.empty:
-        for record in snapshot.to_dict("records"):
-            rid = safe_int(record.get("ID"))
-            if rid not in label_completion:
-                label_completion[rid] = ("เสร็จสิ้น" in safe_str(record.get("สถานะงาน"))
-                    and first_valid_datetime(record.get("เสร็จจริง")) is not None)
-    def sort_key(key):
-        return queue_keys[key]
-    machines = {}
-    for key in sorted(rows, key=sort_key):
-        machines.setdefault(safe_str(rows[key].get("เลือกเครื่องจักร")), []).append(key)
-    prior_machine = {}
+            finish=first_valid_datetime(row.get("เสร็จจริง"))
+            if finish is not None:completed[key]=finish
+    queue_keys={}
+    for key,row in rows.items():
+        order=get_production_queue_sort_key(row)
+        queue_keys[key]=(order[0],row["_flow_input"]) if preserve_input_order else order
+    previous={key:flow_previous_job_id(row) for key,row in rows.items()}
+    completion={safe_int(row.get("ID")):"เสร็จสิ้น" in safe_str(row.get("สถานะงาน")) and first_valid_datetime(row.get("เสร็จจริง")) is not None for row in records}
+    machines={}
+    for key in sorted(rows,key=lambda key:queue_keys[key]):machines.setdefault(safe_str(rows[key].get("เลือกเครื่องจักร")),[]).append(key)
+    prior={}
     for keys in machines.values():
-        for prior, key in zip(keys, keys[1:]):
-            if not any(word in safe_str(rows[key].get("สถานะงาน")) for word in ("กำลังผลิต","พักงาน","รอวัสดุ")):
-                prior_machine[key] = prior
-    done, available, machine_available = {}, dict(completed), {}
-    pending = set(rows)
+        for left,right in zip(keys,keys[1:]):
+            if not any(word in safe_str(rows[right].get("สถานะงาน")) for word in ("กำลังผลิต","พักงาน","รอวัสดุ")):prior[right]=left
+    done,available,machine_available,blocked,positions={},dict(completed),{},{},{}
+    pending=set(rows)
+    def finish_row(key,row,start,finish,issue,remaining,nominal=None):
+        machine=safe_str(row.get("เลือกเครื่องจักร"))
+        positions[machine]=positions.get(machine,0)+1
+        row.update({"_chain_start":start,"_chain_finish":finish,"_schedule_issue":issue,
+                    "_remaining_minutes":remaining,"_plan_finish":nominal,"_queue_position":positions[machine],
+                    "Process":flow_process_label(row,completion)})
+        done[key]=row;available[key]=finish
+        if finish is None:blocked[machine]=True
+        else:machine_available[machine]=max(machine_available.get(machine,finish),finish)
     while pending:
-        route_eligible = [key for key in pending if not predecessors[key]
-                          or predecessors[key] in available]
-        eligible = [key for key in route_eligible if key not in prior_machine or prior_machine[key] not in pending]
+        route_ready=[key for key in pending if not previous[key] or previous[key] in available]
+        eligible=[key for key in route_ready if key not in prior or prior[key] not in pending]
+        if not eligible:eligible=route_ready
         if not eligible:
-            # A machine queue swap may oppose route order. Keep route order safe and
-            # postpone the conflicting machine slot rather than deadlock the forecast.
-            eligible = route_eligible
-        if not eligible:
-            for key in pending:
-                row = rows[key].copy()
-                row["_chain_start"], row["_chain_finish"] = None, None
-                row["Process"] = flow_process_label(row, label_completion) + " · รอตรวจข้อมูลขั้นก่อนหน้า"
-                done[key] = row
+            for key in sorted(pending,key=lambda key:queue_keys[key]):
+                finish_row(key,rows[key].copy(),None,None,"รอตรวจข้อมูล Process ก่อนหน้า: ไม่พบ Finish หรือเส้นทางวน",None)
             break
-        key = min(eligible, key=sort_key)
-        row = rows[key].copy()
-        machine = safe_str(row.get("เลือกเครื่องจักร"))
-        live = any(word in safe_str(row.get("สถานะงาน")) for word in ("กำลังผลิต","พักงาน","รอวัสดุ"))
+        key=min(eligible,key=lambda key:queue_keys[key]);row=rows[key].copy()
+        machine=safe_str(row.get("เลือกเครื่องจักร"))
+        live=any(word in safe_str(row.get("สถานะงาน")) for word in ("กำลังผลิต","พักงาน","รอวัสดุ"))
         if live:
-            window = calculate_machine_chain_legacy(pd.DataFrame([row]), active_only=True, as_of=now).iloc[0]
-            start, finish = first_valid_datetime(window["_chain_start"]), first_valid_datetime(window["_chain_finish"])
+            window=calculate_machine_chain_legacy(pd.DataFrame([row]),as_of=now).iloc[0]
+            finish_row(key,row,first_valid_datetime(window.get("_chain_start")),first_valid_datetime(window.get("_chain_finish")),
+                       safe_str(window.get("_schedule_issue")),window.get("_remaining_minutes"),first_valid_datetime(window.get("_plan_finish")))
         else:
-            start = production_waiting_anchor(row, machine_available.get(machine), now) or now
-            previous = predecessors[key]
-            if previous:
-                start = max(start, available[previous])
-            not_before = production_not_before(row)
-            if not_before is not None:
-                start = max(start, not_before)
-            effective = next((day for day, _ in reversed(calendar_changes()) if day <= now.date()), None)
-            if effective:
-                start = max(start, datetime.combine(effective, dtime()))
-            start = get_next_valid_work_time(start)
-            _, finish = add_work_time_with_shift(start, production_waiting_minutes(row, now)/60)
-        row["_chain_start"], row["_chain_finish"] = start, finish
-        row["Process"] = flow_process_label(row, label_completion)
-        done[key] = row
-        free = max(finish, now) if live and finish is not None else finish
-        if free is not None:
-            available[key] = free
-            machine_available[machine] = max(machine_available.get(machine, free), free)
+            remaining,issue=production_remaining_work(row,now)
+            dep=previous[key]
+            blocked_reason=("รอเวลาคงเหลือ/ตรวจเวลาของคิวก่อนหน้าในเครื่องนี้" if blocked.get(machine) else
+                            "ยังไม่ยืนยันเวลาจบ Process ก่อนหน้า" if dep and available[dep] is None else "")
+            if blocked_reason:
+                finish_row(key,row,None,None,issue or blocked_reason,remaining)
+            else:
+                anchor=production_waiting_anchor(row,machine_available.get(machine),now)
+                if anchor is None:
+                    finish_row(key,row,None,None,issue or "ยังไม่มีกำหนดเริ่มคิวที่ยืนยันได้",remaining)
+                else:
+                    if dep:anchor=max(anchor,available[dep])
+                    release=production_not_before(row)
+                    if release is not None:anchor=max(anchor,release)
+                    effective=next((day for day,_ in reversed(calendar_changes()) if day<=now.date()),None)
+                    if effective:anchor=max(anchor,datetime.combine(effective,dtime()))
+                    start=get_next_valid_work_time(anchor);finish=None
+                    if remaining is not None and not issue:_,finish=add_work_time_with_shift(start,remaining/60.0)
+                    finish_row(key,row,start,finish,issue,remaining)
         pending.remove(key)
-    result = pd.DataFrame([done[key] for key in selected_keys if key in done])
+    result=pd.DataFrame([done[key] for key in selected if key in done])
     if not active_only:
-        closed = scope[~scope["สถานะงาน"].astype(str).str.contains("กำลังผลิต|รอคิว|พักงาน|รอวัสดุ", regex=True, na=False)]
-        if not closed.empty:
-            closed = calculate_machine_chain_legacy(closed, active_only=False, as_of=now)
-            result = pd.concat([result, closed], ignore_index=True)
-    if result.empty:
-        return calculate_machine_chain_legacy(source_df, active_only, preserve_input_order, as_of)
-    result = result.sort_values(["เลือกเครื่องจักร","_chain_start","ID"], kind="stable", na_position="last")
-    return result.drop(columns=["_flow_return","_flow_input"], errors="ignore").reset_index(drop=True)
+        closed=scope[~scope["สถานะงาน"].astype(str).str.contains("กำลังผลิต|รอคิว|พักงาน|รอวัสดุ",regex=True,na=False)]
+        if not closed.empty:result=pd.concat([result,calculate_machine_chain_legacy(closed,active_only=False,as_of=now)],ignore_index=True)
+    if result.empty:return calculate_machine_chain_legacy(source_df,active_only,preserve_input_order,now)
+    return sort_production_forecast(result).drop(columns=["_flow_return","_flow_input"],errors="ignore")
 
 
 def get_current_production_window(row):
@@ -2593,8 +2749,9 @@ def urgent_insert_ready_at(machine_name: str, insert_mode: str, target_id, jobs_
             # ห้ามยึดเวลาเริ่มเดิมของคิวเป้าหมาย เพราะเวลานั้นจะถูกเลื่อนหลังแทรก
             if target_index > 0:
                 predecessor_finish = live_timeline[target_index - 1].get("finish")
-                if predecessor_finish is not None and not pd.isna(predecessor_finish):
-                    return get_next_valid_work_time(max(predecessor_finish, now_dt))
+                if predecessor_finish is None or pd.isna(predecessor_finish):
+                    raise ValueError("ยังไม่ยืนยันเวลาจบคิวก่อนหน้า กรุณาระบุเวลาคงเหลือก่อนแทรกงาน")
+                return get_next_valid_work_time(max(predecessor_finish, now_dt))
             return get_next_valid_work_time(now_dt)
     running = machine_jobs[machine_jobs["สถานะงาน"].astype(str).str.contains("กำลังผลิต|พักงาน", regex=True)]
     if not running.empty:
@@ -2603,6 +2760,8 @@ def urgent_insert_ready_at(machine_name: str, insert_mode: str, target_id, jobs_
             value for value in live_chain.get("_chain_finish", pd.Series(dtype=object))
             if value is not None and not pd.isna(value)
         ]
+        if len(live_finishes) != len(live_chain):
+            raise ValueError("งานกำลังทำยังไม่ยืนยันเวลาจบ กรุณาระบุเวลาคงเหลือก่อนแทรกงาน")
         if live_finishes:
             return get_next_valid_work_time(max(max(live_finishes), now_dt))
     return get_next_valid_work_time(now_dt)
@@ -2622,8 +2781,7 @@ def machine_active_queue_timeline(machine_name: str, jobs_df: pd.DataFrame):
     for _, row in machine_jobs.iterrows():
         row_start = row.get("_chain_start")
         row_finish = row.get("_chain_finish")
-        if row_start is None or row_finish is None or pd.isna(row_start) or pd.isna(row_finish):
-            continue
+        # Keep unknown windows so append/preview callers cannot silently skip a blocking job.
         timeline.append({
             "id": safe_int(row.get("ID")),
             "plan": safe_str(row.get("แผนงาน"), "-"),
@@ -2640,6 +2798,8 @@ def normal_append_ready_at(machine_name: str, requested_start: datetime, jobs_df
     timeline = machine_active_queue_timeline(machine_name, jobs_df)
     if not timeline:
         return requested_start
+    if any(item["finish"] is None or pd.isna(item["finish"]) for item in timeline):
+        raise ValueError("ยังต่อท้ายคิวไม่ได้: กรุณาระบุเวลาคงเหลือ/ตรวจเวลาของคิวก่อนหน้า")
     return get_next_valid_work_time(max(requested_start, get_bangkok_now().replace(tzinfo=None), max(item["finish"] for item in timeline)))
 
 def get_other_running_job(machine_name: str, exclude_job_id=None):
@@ -2725,15 +2885,14 @@ def queue_movement_actor_input(widget_key):
 
 
 def queue_movement_positions(raw_rows):
-    """เลขคิวทั้งเครื่องด้วยกฎเดียวกับใบจ่ายคิว รวมงานที่กำลังผลิต/พัก"""
-    rows = []
-    for raw in raw_rows:
-        if not any(word in safe_str(raw.get("status")) for word in ("รอคิว", "กำลังผลิต", "พักงาน", "รอวัสดุ")):
-            continue
-        rows.append({**raw, "ID": raw.get("id"), "สถานะงาน": raw.get("status"),
-                     "เริ่มจริง": raw.get("actual_start"), "วัน-เวลาขึ้นงาน": raw.get("ready_at")})
-    return {safe_int(row["ID"]): index for index, row in
-            enumerate(sorted(rows, key=get_production_queue_sort_key), 1)}
+    """Record positions from the same forecast/dispatch order shown in every live view."""
+    records=list(raw_rows)
+    if not records:return {}
+    jobs=pd.DataFrame(records).rename(columns={"id":"ID","plan_code":"แผนงาน","drawing_name":"ชื่อ Drawing.",
+        "machine_name":"เลือกเครื่องจักร","status":"สถานะงาน","ready_at":"วัน-เวลาขึ้นงาน","actual_start":"เริ่มจริง",
+        "setup_mins":"Setup (น.)","basic_hrs":"Basic (น.)","prog_hrs":"โปรแกรม (น.)"})
+    result=calculate_production_chain(jobs,active_only=True)
+    return {safe_int(row["ID"]):safe_int(row["_queue_position"],0) for row in result.to_dict("records")}
 
 
 def queue_movement_pending_key():
@@ -2988,7 +3147,7 @@ def normalize_step_progress(raw_progress, step_name, status="", actual_start=Non
             steps[-1]["finished_at"] = finish_dt.strftime("%Y-%m-%d %H:%M:%S")
         current_index = len(steps) - 1
     result = {"steps": steps, "current_index": current_index}
-    for key in ("schedule_mode", "planned_not_before", "restart_history", "timing_restarted_at", "queue_rank", "machine_time_segments", "machine_cost_history_incomplete", "cancelled_start_history", "finish_undo_history", "yielded_for_urgent", "flow_previous_job_id", "flow_sequence", "flow_total", "flow_waiting"):
+    for key in ("schedule_mode", "planned_not_before", "restart_history", "timing_restarted_at", "queue_rank", "machine_time_segments", "machine_cost_history_incomplete", "cancelled_start_history", "finish_undo_history", "yielded_for_urgent", "flow_previous_job_id", "flow_sequence", "flow_total", "flow_waiting", "remaining_work_estimates"):
         if key in progress:
             result[key] = progress[key]
     return result
@@ -3013,6 +3172,7 @@ def build_cancel_wrong_start_payload(row, reason, cancelled_at):
     history = list(progress.get("cancelled_start_history", []))
     history.append({"cancelled_at": cancelled_at, "reason": reason.strip(), "before": snapshot})
     progress["cancelled_start_history"] = history
+    progress.pop("remaining_work_estimates", None)
     steps[0].update(started_at=None, finished_at=None, paused_seconds=0.0,
                     pending_pause_started_at=None, timing_cancelled=False)
     return {"status": "🟧 รอคิวผลิต", "actual_start": None, "actual_finish": None,
@@ -3190,6 +3350,7 @@ def prepare_work_order_time_restart(job, new_actual_start, reason, note=""):
     progress.pop("planned_not_before", None)
     progress.pop("machine_time_segments", None)
     progress.pop("machine_cost_history_incomplete", None)
+    progress.pop("remaining_work_estimates", None)
     for step_index, step in enumerate(steps):
         step["paused_seconds"] = 0.0
         step["pending_pause_started_at"] = None
@@ -3573,6 +3734,16 @@ def insert_urgent_job_into_waiting_queue(
             ) / 60.0,
         )
         initial_payload["baseline_finish_at"] = initial_finish.strftime("%Y-%m-%d %H:%M:%S")
+        preview_row = {**initial_payload, "id": 0}
+        preview_waiting = waiting_rows.copy()
+        preview_waiting.insert(insert_index, preview_row)
+        preview_frame = pd.DataFrame(active_rows + preview_waiting).rename(columns={
+            "id":"ID", "plan_code":"แผนงาน", "drawing_name":"ชื่อ Drawing.", "machine_name":"เลือกเครื่องจักร",
+            "status":"สถานะงาน", "ready_at":"วัน-เวลาขึ้นงาน", "actual_start":"เริ่มจริง",
+            "setup_mins":"Setup (น.)", "basic_hrs":"Basic (น.)", "prog_hrs":"โปรแกรม (น.)"})
+        preview_chain = calculate_production_chain(preview_frame, active_only=True, preserve_input_order=True)
+        if preview_chain["_chain_finish"].isna().any():
+            return False, "ยังไม่สร้างงานด่วน: กรุณาระบุเวลาคงเหลือ/ตรวจเวลาของคิวก่อนหน้าให้ครบก่อน", []
         insert_res = requests.post(endpoint, headers=get_supabase_headers(), json=initial_payload, timeout=8)
         # รองรับฐานข้อมูลรุ่นเก่าที่ยังไม่มีคอลัมน์ qty เช่นเดียวกับการสร้างใบงานปกติ
         if insert_res.status_code not in [200, 201] and "qty" in initial_payload:
@@ -3603,29 +3774,6 @@ def insert_urgent_job_into_waiting_queue(
         waiting_chain = ordered_chain[
             ordered_chain["สถานะงาน"].astype(str).str.contains("รอคิว", na=False)
         ].copy()
-
-        # เวลากำหนดเองเป็นเวลาเริ่มเร็วที่สุดของงานด่วน หากคิวก่อนหน้ายังไม่จบ
-        # ระบบจะเริ่มหลังคิวก่อนหน้าและเลื่อนคิวรอถัดไปตามกะโรงงาน
-        if requested_start_dt is not None and not waiting_chain.empty:
-            urgent_positions = waiting_chain.index[waiting_chain["ID"].apply(safe_int) == inserted_id].tolist()
-            if urgent_positions:
-                urgent_pos = waiting_chain.index.get_loc(urgent_positions[0])
-                computed_urgent_start = waiting_chain.iloc[urgent_pos].get("_chain_start")
-                if (
-                    computed_urgent_start is None or pd.isna(computed_urgent_start)
-                    or computed_urgent_start < requested_start_dt
-                ):
-                    cursor = requested_start_dt
-                    for positional_index in range(urgent_pos, len(waiting_chain)):
-                        row_index = waiting_chain.index[positional_index]
-                        not_before = production_not_before(waiting_chain.loc[row_index])
-                        cursor = get_next_valid_work_time(max(cursor, not_before) if not_before is not None else cursor)
-                        waiting_chain.at[row_index, "_chain_start"] = cursor
-                        _, recalculated_finish = add_work_time_with_shift(
-                            cursor, get_planned_minutes(waiting_chain.loc[row_index]) / 60.0
-                        )
-                        waiting_chain.at[row_index, "_chain_finish"] = recalculated_finish
-                        cursor = recalculated_finish
 
         expected_by_id, changed_rows = {}, []
         urgent_start = urgent_finish = None
@@ -4344,6 +4492,7 @@ def render_machine_activity_dashboard(calc_df):
         k4.metric("พักวันนี้", int(today_events["event_type"].eq("Pause Step").sum()) if not today_events.empty else 0)
         k5.metric("ย้ายเครื่องวันนี้", int(today_events["event_type"].eq("Move Machine").sum()) if not today_events.empty else 0)
 
+        render_production_forecast_issues(calculate_production_chain(calc_df, active_only=True))
         st.markdown("#### 🚨 เครื่องที่ต้องติดตามตอนนี้")
         if hold_live.empty:
             st.success("ไม่มีเครื่องที่กำลังพักหรือหยุดรอแก้ไข")
@@ -7103,7 +7252,11 @@ def render_work_order_readonly(source_df, precomputed_chain=None):
     work_df["_dt_finish"] = work_df["_chain_finish"]
     work_df["วัน-เวลาขึ้นงาน"] = work_df["_chain_start"]
     work_df["วัน-เวลาจบงาน"] = work_df["_chain_finish"]
-    work_df["ลำดับคิว"] = "คิวที่ " + (work_df.groupby("เลือกเครื่องจักร").cumcount() + 1).astype(str)
+    work_df = sort_production_forecast(work_df)
+    render_production_forecast_issues(work_df)
+    work_df["ลำดับคิว"] = "คิวที่ " + work_df["_queue_position"].astype(str)
+    work_df["ข้อควรตรวจเวลา"] = work_df["_schedule_issue"]
+    work_df["คงเหลือ (นาที)"] = pd.to_numeric(work_df["_remaining_minutes"], errors="coerce").round(2)
     work_df["เครื่องจักร / แผนก"] = work_df["เลือกเครื่องจักร"].map(lambda value: safe_str(value, "-"))
     work_df["สถานะ"] = work_df["สถานะงาน"].map(lambda value: safe_str(value, "-"))
     work_df["กำหนดพร้อมขึ้นงาน"] = work_df["_baseline_dt"].apply(format_thai_datetime)
@@ -7194,11 +7347,7 @@ def render_work_order_readonly(source_df, precomputed_chain=None):
         view_df = view_df[view_df["วัสดุ"].map(normalize_filter_key) == normalize_filter_key(material_filter)]
 
     st.caption(f"แสดงผล {len(view_df):,} จากคิวงานทั้งหมด {len(work_df):,} รายการ")
-    display_columns = [
-        "ID", "เครื่องจักร / แผนก", "ลำดับคิว", "สถานะ", "ประเภทงาน", "แผนงาน", "ชื่อ Drawing.",
-        "จำนวน", "วัสดุ", "ขั้นตอน (Step)", "Process", "กำหนดพร้อมขึ้นงาน", "เริ่มขึ้นงานตามแผน",
-        "จบงานตามแผน", "รวม (ชม.)", "Setup (น.)", "Basic (น.)", "โปรแกรม (น.)"
-    ]
+    display_columns = ['ID', 'เครื่องจักร / แผนก', 'ลำดับคิว', 'สถานะ', 'ประเภทงาน', 'แผนงาน', 'ชื่อ Drawing.', 'จำนวน', 'วัสดุ', 'ขั้นตอน (Step)', 'Process', 'กำหนดพร้อมขึ้นงาน', 'เริ่มขึ้นงานตามแผน', 'จบงานตามแผน', 'รวม (ชม.)', 'Setup (น.)', 'Basic (น.)', 'โปรแกรม (น.)', 'คงเหลือ (นาที)', 'ข้อควรตรวจเวลา']
     if mobile_view or tablet_view:
         page_size_options = [10, 20] if mobile_view else [12, 24]
         page_size = st.selectbox(
@@ -12240,7 +12389,7 @@ def _render_shop_finish_controls(target_id, selected_m, current_step_index, trac
             step_finish_str = step_finish_dt.strftime('%Y-%m-%d %H:%M:%S')
             fresh_has_next_step = fresh_step_index < len(fresh_tracked_steps) - 1
             finish_payload = advance_finished_shop_step(fresh_step_progress, step_finish_str, auto_start_next)
-            if update_supabase_job(target_id, finish_payload, clear_cache=False):
+            if update_production_timing_job(target_id, finish_payload, fresh_finish_row, clear_cache=False):
                 clear_shop_work_caches()
                 st.success("✅ บันทึก Finish สำเร็จแล้ว กำลังอัปเดตคิวงาน")
                 st.session_state.pop('pending_shop_finish_confirmation', None)
@@ -13088,9 +13237,7 @@ def summarize_finished_history_months(source_df, today):
 
 def build_work_order_print_document(source_df, filters, printed_at):
     """Print filtered jobs grouped by factory machine order, then numeric queue order."""
-    columns = ["เครื่องจักร / แผนก", "ลำดับคิว", "สถานะ", "ประเภทงาน", "แผนงาน", "ชื่อ Drawing.",
-               "จำนวน", "วัสดุ", "ขั้นตอน (Step)", "Process", "กำหนดพร้อมขึ้นงาน", "เริ่มขึ้นงานตามแผน",
-               "จบงานตามแผน", "Setup (น.)", "Basic (น.)", "โปรแกรม (น.)", "รวม (ชม.)"]
+    columns = ['เครื่องจักร / แผนก', 'ลำดับคิว', 'สถานะ', 'ประเภทงาน', 'แผนงาน', 'ชื่อ Drawing.', 'จำนวน', 'วัสดุ', 'ขั้นตอน (Step)', 'Process', 'กำหนดพร้อมขึ้นงาน', 'เริ่มขึ้นงานตามแผน', 'จบงานตามแผน', 'Setup (น.)', 'Basic (น.)', 'โปรแกรม (น.)', 'รวม (ชม.)', 'คงเหลือ (นาที)', 'ข้อควรตรวจเวลา']
     selected_columns = [column for column in columns if column in source_df.columns]
     printable = source_df[selected_columns].copy()
     if "เครื่องจักร / แผนก" in printable.columns:
@@ -13451,6 +13598,7 @@ def prepare_production_chart_queue(calc_df):
         # ต้องเก็บเวลาเริ่มจริงไว้เป็นจุดตั้งต้นของงานที่กด Start แล้ว
         # มิฉะนั้นการรันลูกโซ่ใหม่จะย้อนกลับไปใช้ ready_at เก่าและลากทั้งเครื่องไปวันเดิม
         "เริ่มจริง", "เสร็จจริง", "เริ่มพักจริง", "เวลาพักสะสม (วินาที)", "ติดตาม Step",
+        "กำหนดพร้อมขึ้นงาน (Baseline)", "เวลาจบ Baseline",
     ]
     calc_df = calc_df[[c for c in column_order if c in calc_df.columns]]
     active_jobs_editor_df = calc_df[calc_df["สถานะงาน"].isin(["🟧 รอคิวผลิต", "🟦 กำลังผลิต", "🟨 พักงาน (รอวัสดุ)"])].copy()
@@ -13482,7 +13630,9 @@ def prepare_production_chart_queue(calc_df):
     active_jobs_editor_df = calculate_production_chain(active_jobs_editor_df, active_only=True)
     active_jobs_editor_df["วัน-เวลาขึ้นงาน"] = active_jobs_editor_df["_chain_start"].apply(format_thai_datetime)
     active_jobs_editor_df["วัน-เวลาจบงาน"] = active_jobs_editor_df["_chain_finish"].apply(format_thai_datetime)
-    active_jobs_editor_df = active_jobs_editor_df.drop(columns=["_chain_start", "_chain_finish"], errors="ignore")
+    # Keep precise forecast columns and queue positions; formatted strings are display only.
+    active_jobs_editor_df["ข้อควรตรวจเวลา"] = active_jobs_editor_df["_schedule_issue"]
+    active_jobs_editor_df["คงเหลือ (นาที)"] = pd.to_numeric(active_jobs_editor_df["_remaining_minutes"], errors="coerce").round(2)
     active_jobs_editor_df["รวม (ชม.)"] = ((active_jobs_editor_df["Setup (น.)"] + active_jobs_editor_df["Basic (น.)"] + active_jobs_editor_df["โปรแกรม (น.)"]) / 60.0).round(2)
 
     # ลำดับคำนวณด้านบนต้องแยกตามเครื่องเพื่อให้ลูกโซ่ของแต่ละเครื่องถูกต้อง
@@ -14410,6 +14560,11 @@ def unified_route_preview(stages, jobs, now):
         else:
             active = jobs
         timeline = machine_active_queue_timeline(machine, active)
+        if cursor is None or any(item["finish"] is None or pd.isna(item["finish"]) for item in timeline):
+            output.append({"ลำดับ":number,"ขั้นตอน":stage["name"],"เครื่องจักร":machine,
+                "เริ่มคาดการณ์":"รอตรวจเวลาคิวก่อนหน้า","จบคาดการณ์":"ยังไม่ยืนยัน","นาทีแผน":stage["minutes"]})
+            cursor = None
+            continue
         available = max([now] + [item["finish"] for item in timeline])
         requested = first_valid_datetime(stage.get("requested_start"))
         start = get_next_valid_work_time(max([cursor, available, tails.get(machine, now)] + ([requested] if requested else [])))
@@ -16906,6 +17061,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
 
                                 now_str = confirm_now.strftime("%Y-%m-%d %H:%M:%S")
                                 update_results = []
+                                batch_timing_payloads = []
                                 fully_finished_rows = []
                                 for _, r in fresh_batch_jobs.iterrows():
                                     progress = normalize_step_progress(
@@ -16977,25 +17133,36 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                         payload = advance_finished_shop_step(progress, now_str, auto_start_next=True)
                                         if "เสร็จสิ้น" in payload["status"]:
                                             fully_finished_rows.append(r)
-                                    update_ok = update_supabase_job(int(r["ID"]), payload, clear_cache=False)
-                                    update_results.append(update_ok)
-                                    if update_ok and guard_action in {"pause", "resume", "return_waiting"}:
-                                        current_step = progress["steps"][idx]
-                                        log_job_event(
-                                            safe_int(r["ID"]),
-                                            safe_str(r.get("แผนงาน"), "-"),
-                                            safe_str(r.get("ชื่อ Drawing."), "-"),
-                                            selected_m,
-                                            "Resume Step" if guard_action == "resume" else "Return to Queue",
-                                            idx + 1,
-                                            safe_str(current_step.get("name"), safe_str(r.get("ขั้นตอน (Step)"), "-")),
-                                            (
-                                                "หยุดคิวทั้งหมดจาก Batch Processing"
-                                                if guard_action == "pause" else
-                                                ("คืนคิวที่หยุดจาก Batch เป็นรอคิวปกติ" if guard_action == "return_waiting" else "Resume คิวทั้งหมดจาก Batch Processing")
-                                            ),
-                                            "คำสั่งแบบกลุ่มโดยผู้ใช้งานหน้าเครื่อง"
-                                        )
+                                    batch_timing_payloads.append((r.copy(), payload, idx, progress))
+
+                                try:
+                                    operations = [prepare_production_timing_operation(int(r["ID"]), payload, r)
+                                                  for r, payload, idx, progress in batch_timing_payloads]
+                                    endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_jobs"
+                                    persist_job_snapshot_updates(endpoint, operations)
+                                    update_results = [True] * len(operations)
+                                    for r, payload, idx, progress in batch_timing_payloads:
+                                        if guard_action in {"pause", "resume", "return_waiting"}:
+                                            current_step = progress["steps"][idx]
+                                            log_job_event(
+                                                safe_int(r["ID"]),
+                                                safe_str(r.get("แผนงาน"), "-"),
+                                                safe_str(r.get("ชื่อ Drawing."), "-"),
+                                                selected_m,
+                                                "Resume Step" if guard_action == "resume" else "Return to Queue",
+                                                idx + 1,
+                                                safe_str(current_step.get("name"), safe_str(r.get("ขั้นตอน (Step)"), "-")),
+                                                (
+                                                    "หยุดคิวทั้งหมดจาก Batch Processing"
+                                                    if guard_action == "pause" else
+                                                    ("คืนคิวที่หยุดจาก Batch เป็นรอคิวปกติ" if guard_action == "return_waiting" else "Resume คิวทั้งหมดจาก Batch Processing")
+                                                ),
+                                                "คำสั่งแบบกลุ่มโดยผู้ใช้งานหน้าเครื่อง"
+                                            )
+
+                                except Exception as exc:
+                                    update_results = [False]
+                                    st.error("ยังยืนยันคำสั่ง Batch ไม่สำเร็จ: " + safe_str(exc))
 
                                 st.session_state.pop("batch_bulk_guard", None)
                                 fetch_jobs_from_supabase.clear()
@@ -17024,7 +17191,8 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
             m_active = m_active.sort_values(by="_sort_key").drop(columns=["_sort_key"]).reset_index(drop=True)
 
             # ใช้ลูกโซ่กลางหลังสลับคิว; เก็บ Baseline แยกสำหรับงานที่เริ่มแล้ว
-            m_active = calculate_production_chain(m_active, active_only=True).reset_index(drop=True)
+            m_active = sort_production_forecast(calculate_production_chain(m_active, active_only=True))
+            render_production_forecast_issues(m_active)
 
             machine_any_running = any("กำลังผลิต" in str(r.get("สถานะงาน", "")) for _, r in m_all_jobs.iterrows())
             machine_has_paused = any("พักงาน" in str(r.get("สถานะงาน", "")) for _, r in m_all_jobs.iterrows())
@@ -17113,10 +17281,9 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                         step_time_issue = active_step_time_issue(step_row, operator_now)
                         if step_time_issue:
                             st.warning("ข้อมูลเวลาไม่สมบูรณ์: " + step_time_issue)
-                    is_running_overdue = bool(
-                        is_step_running and finish_w_dt is not None and pd.notna(finish_w_dt) and operator_now > finish_w_dt
-                    )
-                    overdue_minutes = int(get_signed_work_seconds_between(finish_w_dt, operator_now) // 60) if is_running_overdue else 0
+                    overdue_reference = production_overdue_reference(step_row)
+                    is_running_overdue = bool(is_step_running and overdue_reference is not None and operator_now > overdue_reference)
+                    overdue_minutes = int(get_signed_work_seconds_between(overdue_reference, operator_now) // 60) if is_running_overdue else 0
 
                     if "Batch" in run_mode:
                         can_start = False  # Batch Start must use the reviewed selection in its control panel.
@@ -17279,10 +17446,11 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                         pause_delta = get_work_seconds_between(hold_started_dt, resume_now)
                                         resume_payload["paused_seconds"] = s_paused_seconds + pause_delta
                                         current_step_item["paused_seconds"] = safe_float(current_step_item.get("paused_seconds"), 0.0) + pause_delta
+                                    current_step_item.pop("pending_pause_started_at", None)
                                     resume_payload["step_progress"] = step_progress
                                     if parse_flexible_datetime(s_start) is None:
                                         resume_payload["actual_start"] = resume_now.strftime("%Y-%m-%d %H:%M:%S")
-                                    if update_supabase_job(target_id, resume_payload):
+                                    if update_production_timing_job(target_id, resume_payload, step_row):
                                         log_job_event(
                                             target_id, plan_code, drawing_code, selected_m, "Resume Step",
                                             current_step_index + 1, current_step_name
@@ -17307,10 +17475,10 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                                 st.warning("กรุณากรอกหมายเหตุเมื่อเลือก ‘อื่น ๆ’")
                                             else:
                                                 pause_now_str = get_bangkok_str()
-                                                if update_supabase_job(target_id, {
+                                                if update_production_timing_job(target_id, {
                                                     "status": "🟨 พักงาน (รอวัสดุ)", "hold_started_at": pause_now_str,
                                                     "step_progress": step_progress
-                                                }):
+                                                }, step_row):
                                                     log_job_event(
                                                         target_id, plan_code, drawing_code, selected_m, "Pause Step",
                                                         current_step_index + 1, current_step_name, pause_reason, pause_note
@@ -17403,7 +17571,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                         }
                                         if parse_flexible_datetime(s_start) is None:
                                             start_payload["actual_start"] = start_now_str
-                                        if update_supabase_job(target_id, start_payload):
+                                        if update_production_timing_job(target_id, start_payload, fresh_start_row):
                                             log_job_event(target_id, plan_code, drawing_code, selected_m, "Resume Step" if is_urgent_resume else "Start Step", current_step_index + 1, current_step_name)
                                             st.session_state.pop("pending_shop_start_confirmation", None)
                                             st.toast(f"เริ่ม Step {current_step_index + 1}: {current_step_name}", icon="🚀")
@@ -17453,6 +17621,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                             st.error(cancel_message)
 
                     current_step_names = [item.get("name", f"Step {idx + 1}") for idx, item in enumerate(tracked_steps)]
+                    render_remaining_work_editor(step_row)
                     st.markdown("**รายการ Step และเวลาทำงานจริงในคิวนี้**")
                     step_status_lines = []
                     for idx, item in enumerate(tracked_steps):
@@ -17902,7 +18071,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                             return
                         try:
                             endpoint = st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/cnc_jobs"
-                            response = requests.get(endpoint, headers=get_supabase_headers(), params={"id": f"eq.{job_id}", "select": "status,step_progress"}, timeout=8)
+                            response = requests.get(endpoint, headers=get_supabase_headers(), params={"id": f"eq.{job_id}", "select": "*"}, timeout=8)
                             live_rows = response.json() if response.status_code == 200 else []
                             if not live_rows or "รอคิว" not in safe_str(live_rows[0].get("status")):
                                 st.error("ใบงานเปลี่ยนสถานะหรืออ่านข้อมูลไม่สำเร็จ กรุณารีเฟรช")
@@ -17913,7 +18082,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                 metadata.pop("planned_not_before", None)
                             else:
                                 metadata["planned_not_before"] = requested.strftime("%Y-%m-%d %H:%M:%S")
-                            if update_supabase_job(job_id, {"step_progress": metadata}):
+                            if update_production_timing_job(job_id, {"step_progress": metadata}, live_rows[0]):
                                 st.session_state[saved_signature_key] = save_signature
                                 st.session_state.pop("editor_cnc_jobs_grid_main", None)
                                 st.toast("บันทึกเวลาเริ่มและคำนวณคิวใหม่แล้ว", icon="✅")
@@ -18694,10 +18863,10 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                             # จัดคิวและคำนวณใหม่ด้วยเครื่องคำนวณกลาง รวมแถวที่เพิ่งเพิ่มด้วย
                             save_source = calculate_production_chain(save_source, active_only=True)
                             save_errors = []
-                            missing_chain = save_source["_chain_start"].isna()
+                            missing_chain = save_source["_chain_start"].isna() | save_source["_chain_finish"].isna()
                             for machine_name in sorted(affected_machines):
                                 if bool((missing_chain & (save_source["เลือกเครื่องจักร"].astype(str) == machine_name)).any()):
-                                    save_errors.append(f"{machine_name}: กรุณากำหนดวันเวลาเริ่มของคิวแรก")
+                                    save_errors.append(f"{machine_name}: ยังยืนยันเวลาเริ่ม/จบตามคิวไม่ได้ กรุณาระบุเวลาคงเหลือหรือตรวจ Process ก่อนหน้า")
                             save_source["วัน-เวลาขึ้นงาน"] = save_source["_chain_start"].apply(format_thai_datetime)
                             save_source["วัน-เวลาจบงาน"] = save_source["_chain_finish"].apply(format_thai_datetime)
                             save_source = save_source.drop(columns=["_chain_start", "_chain_finish"], errors="ignore")
@@ -18786,7 +18955,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                     row_saved = (
                                         insert_supabase_job(payload, clear_cache=False)
                                         if row_id is None
-                                        else update_supabase_job(row_id, payload, clear_cache=False)
+                                        else update_production_timing_job(row_id, payload, original_by_id.get(row_id, {}), clear_cache=False)
                                     )
                                     if row_saved and row_id is not None:
                                         parsed_ready_by_id[row_id] = dt_parsed
@@ -18823,7 +18992,10 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                             restore_payload["baseline_ready_at"] = old_base_start.strftime("%Y-%m-%d %H:%M:%S")
                                         if old_base_finish is not None and pd.notna(old_base_finish):
                                             restore_payload["baseline_finish_at"] = old_base_finish.strftime("%Y-%m-%d %H:%M:%S")
-                                        update_supabase_job(rollback_id, restore_payload, clear_cache=False)
+                                        proposed = next((entry[3] for entry in pending_saves if entry[1] == rollback_id), {})
+                                        expected_after = {**production_displayed_expected(old), **proposed}
+                                        if not update_production_timing_job(rollback_id, restore_payload, expected_after, clear_cache=False):
+                                            save_errors.append(f"ID {rollback_id}: มีข้อมูลใหม่ ไม่คืนค่าทับ กรุณาตรวจรายการ")
 
                             if save_success:
                                 if not verify_supabase_ready_times(parsed_ready_by_id):
@@ -18889,13 +19061,10 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 df_wo_direct["_dt_start"] = df_wo_direct["วัน-เวลาขึ้นงาน"].apply(parse_flexible_datetime)
                 df_wo_direct["_dt_finish"] = df_wo_direct["วัน-เวลาจบงาน"].apply(parse_flexible_datetime)
 
-                def get_wo_queue_order(r):
-                    return get_production_queue_sort_key(r)
+                df_wo_direct = sort_production_forecast(df_wo_direct)
+                render_production_forecast_issues(df_wo_direct)
 
-                df_wo_direct["_wo_order"] = df_wo_direct.apply(get_wo_queue_order, axis=1)
-                df_wo_direct = df_wo_direct.sort_values(by=["เลือกเครื่องจักร", "_wo_order"]).drop(columns=["_wo_order"]).reset_index(drop=True)
-
-                df_wo_direct["ลำดับคิว"] = df_wo_direct.groupby("เลือกเครื่องจักร").cumcount() + 1
+                df_wo_direct["ลำดับคิว"] = df_wo_direct["_queue_position"]
                 df_wo_direct["ลำดับคิว"] = df_wo_direct["ลำดับคิว"].apply(lambda q: f"คิวที่ {q}")
 
                 df_wo_direct["เครื่องจักร / แผนก"] = df_wo_direct["เลือกเครื่องจักร"]
@@ -19082,11 +19251,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
 
                 st.dataframe(
                     styled_df_display,
-                    column_order=[
-                        "เครื่องจักร / แผนก", "ลำดับคิว", "สถานะ", "ประเภทงาน", "แผนงาน", "ชื่อ Drawing.", 
-                        "จำนวน", "วัสดุ", "ขั้นตอน (Step)", "Process", "กำหนดพร้อมขึ้นงาน", 
-                        "เริ่มขึ้นงานตามแผน", "จบงานตามแผน", "Setup (น.)", "Basic (น.)", "โปรแกรม (น.)", "รวม (ชม.)"
-                    ],
+                    column_order=['เครื่องจักร / แผนก', 'ลำดับคิว', 'สถานะ', 'ประเภทงาน', 'แผนงาน', 'ชื่อ Drawing.', 'จำนวน', 'วัสดุ', 'ขั้นตอน (Step)', 'Process', 'กำหนดพร้อมขึ้นงาน', 'เริ่มขึ้นงานตามแผน', 'จบงานตามแผน', 'Setup (น.)', 'Basic (น.)', 'โปรแกรม (น.)', 'รวม (ชม.)', 'คงเหลือ (นาที)', 'ข้อควรตรวจเวลา'],
                     column_config={
                         "ID": None, "flow_case_id": None,
                                 "Process": st.column_config.TextColumn("Process / การรับงาน", width=220, disabled=True),
@@ -21869,7 +22034,7 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
             tv_chain = calculate_production_chain(df_live, active_only=True)
             if not tv_chain.empty:
                 tv_chain_by_id = tv_chain.set_index("ID")
-                for chain_column in ("_chain_start", "_chain_finish"):
+                for chain_column in ("_chain_start", "_chain_finish", "_plan_finish", "_queue_position", "_schedule_issue"):
                     df_live[chain_column] = df_live["ID"].map(tv_chain_by_id[chain_column])
         tv_events = fetch_job_events(500)
 
@@ -21900,8 +22065,9 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
             """เวลาและธงเกินกำหนดจากลูกโซ่เดียวกับใบจ่ายคิวทุกเครื่อง"""
             plan_start, plan_finish = get_current_production_window(job_row)
             start_txt = format_thai_datetime(plan_start) or "-"
-            finish_txt = format_thai_datetime(plan_finish) or "-"
-            is_overdue = bool(plan_finish is not None and now_bangkok.replace(tzinfo=None) > plan_finish)
+            finish_txt = (format_thai_datetime(plan_finish) or "-") if plan_finish is not None else ("รอประเมินเวลาคงเหลือ" if safe_str(job_row.get("_schedule_issue")) else "-")
+            overdue_reference = production_overdue_reference(job_row)
+            is_overdue = bool(overdue_reference is not None and now_bangkok.replace(tzinfo=None) > overdue_reference)
             return plan_start, plan_finish, start_txt, finish_txt, is_overdue
 
         def get_tv_actual_start(job_row):
@@ -21912,8 +22078,7 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
         
             if not m_jobs.empty:
                 m_jobs = m_jobs.copy()
-                m_jobs["_tv_queue_order"] = m_jobs.apply(get_production_queue_sort_key, axis=1)
-                m_jobs = m_jobs.sort_values("_tv_queue_order", kind="stable").drop(columns="_tv_queue_order")
+                m_jobs = sort_production_forecast(m_jobs)
 
             running_job = m_jobs[m_jobs["สถานะงาน"].str.contains("กำลังผลิต")].copy()
             # กรณีหลายงานสดใช้ลำดับเดียวกับหน้าเครื่อง พร้อมเก็บจำนวนไว้แจ้งเตือน
