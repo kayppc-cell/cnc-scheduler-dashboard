@@ -22111,6 +22111,8 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
             tv_chain = calculate_production_chain(df_live, active_only=True)
             if not tv_chain.empty:
                 tv_chain_by_id = tv_chain.set_index("ID")
+                if "_plan_finish" not in tv_chain_by_id.columns:
+                    tv_chain_by_id["_plan_finish"] = tv_chain_by_id["_chain_finish"]
                 for chain_column in ("_chain_start", "_chain_finish", "_plan_finish", "_queue_position", "_schedule_issue"):
                     df_live[chain_column] = df_live["ID"].map(tv_chain_by_id[chain_column])
         tv_events = fetch_job_events(500)
@@ -22151,7 +22153,7 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
             return get_current_step_timer_context(job_row)[0]
 
         for idx_m, m in enumerate(MACHINE_LIST):
-            m_jobs = df_live[df_live["เลือกเครื่องจักร"] == m] if not df_live.empty else pd.DataFrame()
+            m_jobs = df_live[df_live["เลือกเครื่องจักร"] == m] if not df_live.empty else pd.DataFrame({"สถานะงาน": pd.Series(dtype="string")})
         
             if not m_jobs.empty:
                 m_jobs = m_jobs.copy()
