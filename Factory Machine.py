@@ -3224,7 +3224,7 @@ def normalize_step_progress(raw_progress, step_name, status="", actual_start=Non
             steps[-1]["finished_at"] = finish_dt.strftime("%Y-%m-%d %H:%M:%S")
         current_index = len(steps) - 1
     result = {"steps": steps, "current_index": current_index}
-    for key in ("schedule_mode", "planned_not_before", "restart_history", "timing_restarted_at", "queue_rank", "machine_time_segments", "machine_cost_history_incomplete", "cancelled_start_history", "finish_undo_history", "yielded_for_urgent", "flow_previous_job_id", "flow_sequence", "flow_total", "flow_waiting", "remaining_work_estimates"):
+    for key in ("schedule_mode", "planned_not_before", "restart_history", "timing_restarted_at", "queue_rank", "machine_time_segments", "machine_cost_history_incomplete", "cancelled_start_history", "finish_undo_history", "yielded_for_urgent", "flow_previous_job_id", "flow_sequence", "flow_total", "flow_waiting", "remaining_work_estimates", "remaining_steps_cancellation"):
         if key in progress:
             result[key] = progress[key]
     return result
@@ -15248,6 +15248,7 @@ def flow_event_history_rows(events, steps):
         "create_route": "สร้างเส้นทางผลิตแล้ว",
         "append_missing_production": "เพิ่มขั้นตอนผลิตที่ยังขาด — ให้ QC รอ",
         "edit_pending_processes": "แก้ไข/ลบ Process ที่ยังไม่เริ่ม และคำนวณคิวใหม่",
+        "cancel_remaining_process_steps": "ยกเลิก Step ที่เหลือ — เก็บประวัติส่วนที่ทำแล้ว",
         "route_machine_synced": "ปรับเครื่องในเส้นทางผลิตตามการย้ายคิว",
         "route_machine_reconciled": "ปรับเครื่องเส้นทางผลิตที่ค้างให้ตรงกับคิวปัจจุบัน",
         "production_finish": "ผลิตขั้นตอนนี้เสร็จแล้ว",
@@ -15260,6 +15261,18 @@ def flow_event_history_rows(events, steps):
         "plan_rework": "จัดเส้นทางแก้ไขแล้ว",
         "enabled": "เปิดใช้การส่งตรวจ QC",
     }
+    cancellations = {}
+    for prior_event in events:
+        if prior_event.get("event") != "cancel_remaining_process_steps":
+            continue
+        prior_details = prior_event.get("details")
+        if isinstance(prior_details, str):
+            try:
+                prior_details = json.loads(prior_details)
+            except (TypeError, ValueError):
+                prior_details = {}
+        if isinstance(prior_details, dict):
+            cancellations[safe_int(prior_details.get("job_id"))] = safe_int(prior_event.get("cycle"), -1)
     result = []
     for event in events:
         details = event.get("details")
@@ -15280,6 +15293,10 @@ def flow_event_history_rows(events, steps):
                 summary.append(f"ขั้นตอน: {name}")
             if machine:
                 summary.append(f"เครื่อง: {machine}")
+        elif kind == "cancel_remaining_process_steps":
+            summary.extend(["Process ลำดับ " + safe_str(details.get("sequence")),
+                            "ยกเลิก: " + " → ".join(safe_str(item.get("name")) for item in details.get("cancelled_steps", []) if isinstance(item, dict)),
+                            "ผู้ยกเลิก: " + safe_str(details.get("actor")), "เหตุผล: " + safe_str(details.get("reason"))])
         elif kind in ("create_route", "plan_rework", "append_missing_production"):
             if kind == "append_missing_production":
                 summary.extend(["ผู้บันทึก: " + safe_str(details.get("actor")), "เหตุผล: " + safe_str(details.get("reason"))])
@@ -15314,7 +15331,7 @@ def flow_event_history_rows(events, steps):
             if reason:
                 summary.append(f"ผลตรวจ: {reason}")
         elif kind == "waiting_qc":
-            summary.append("ผลิตครบทุกขั้นแล้ว รอผู้ตรวจ QC กด Start")
+            summary.append("ปิดงานผลิตและยกเลิก Step ที่เหลือตามประวัติ รอผู้ตรวจ QC กด Start" if safe_int(event.get("cycle"), -1) in cancellations.values() else "ผลิตครบทุกขั้นแล้ว รอผู้ตรวจ QC กด Start")
         elif kind == "enabled":
             summary.append("ส่งตรวจ QC เมื่อผลิตครบทุกขั้น")
         cycle = event.get("cycle")
@@ -15327,7 +15344,7 @@ def flow_event_history_rows(events, steps):
             when = "—"
         result.append({
             "รอบงาน": round_label,
-            "การดำเนินงาน": labels.get(kind, "บันทึกความคืบหน้างาน"),
+            "การดำเนินงาน": ("ปิดเฉพาะส่วนที่ทำเสร็จ — ยกเลิก Step ที่เหลือ" if kind == "production_finish" and safe_int(details.get("job_id")) in cancellations else labels.get(kind, "บันทึกความคืบหน้างาน")),
             "รายละเอียด": " | ".join(summary) or "—",
             "วัน–เวลา": when,
         })
@@ -15483,6 +15500,116 @@ TPC_ADMIN_TIMING_UPDATE_SQL = "-- Install once: dedicated atomic admin timing up
 TPC_ROUTE_MACHINE_SYNC_SQL = "-- TPC: keep current route machine aligned with its linked queue.\n-- Run once after the routing setup. Completed work and all timing fields remain unchanged.\nbegin;\nlock table public.cnc_jobs in share row exclusive mode;\nlock table public.tpc_flow_cases in share row exclusive mode;\nlock table public.tpc_flow_steps in share row exclusive mode;\ncreate or replace function public.tpc_sync_route_machine_from_job()\nreturns trigger language plpgsql security definer set search_path='' set timezone='UTC' as $$\ndeclare s public.tpc_flow_steps; c public.tpc_flow_cases;\nbegin\n if new.machine_name is not distinct from old.machine_name then return new; end if;\n if old.flow_case_id is null then return new; end if;\n select * into c from public.tpc_flow_cases where id=old.flow_case_id for update;\n if not found then raise exception 'Route case missing; machine transfer cancelled'; end if;\n select * into s from public.tpc_flow_steps where job_id=new.id and case_id=c.id;\n if not found then raise exception 'Linked Process missing; machine transfer cancelled'; end if;\n if old.status like '%เสร็จสิ้น%' or new.status like '%เสร็จสิ้น%' or s.finished_at is not null\n    or s.cycle<>c.cycle or c.status not in ('producing','reworking') then\n  raise exception 'Completed or inactive route cannot change machine';\n end if;\n if nullif(btrim(new.machine_name),'') is null then raise exception 'Target machine required'; end if;\n update public.tpc_flow_steps set machine_name=new.machine_name where id=s.id;\n insert into public.tpc_flow_events(case_id,cycle,event,details)\n values(c.id,s.cycle,'route_machine_synced',jsonb_build_object('job_id',new.id,'step_id',s.id,\n   'previous_route_machine',s.machine_name,'from_machine',old.machine_name,'to_machine',new.machine_name));\n return new;\nend $$;\nrevoke all on function public.tpc_sync_route_machine_from_job() from public,anon,authenticated;\ndrop trigger if exists tpc_route_machine_from_job on public.cnc_jobs;\ncreate trigger tpc_route_machine_from_job after update of machine_name on public.cnc_jobs\n for each row execute function public.tpc_sync_route_machine_from_job();\n-- Repair current unfinished mismatches only. Queue machine is the committed operational value.\n-- No Start/Finish/pause, duration, order, or queue dates are written here.\nwith candidates as (\n select s.id,s.case_id,s.cycle,s.job_id,s.machine_name old_machine,j.machine_name new_machine\n from public.tpc_flow_steps s\n join public.cnc_jobs j on j.id=s.job_id and j.flow_case_id=s.case_id\n join public.tpc_flow_cases c on c.id=s.case_id and c.cycle=s.cycle\n where c.status in ('producing','reworking') and s.finished_at is null\n   and j.actual_finish is null and j.status not like '%เสร็จสิ้น%'\n   and nullif(btrim(j.machine_name),'') is not null\n   and s.machine_name is distinct from j.machine_name\n), changed as (\n update public.tpc_flow_steps s set machine_name=x.new_machine from candidates x where s.id=x.id\n returning s.id,s.case_id,s.cycle,s.job_id,x.old_machine,x.new_machine\n)\ninsert into public.tpc_flow_events(case_id,cycle,event,details)\nselect case_id,cycle,'route_machine_reconciled',jsonb_build_object('job_id',job_id,'step_id',id,\n 'previous_route_machine',old_machine,'to_machine',new_machine,'reason','Align current unfinished Process with committed queue machine')\nfrom changed;\nnotify pgrst,'reload schema';\ncommit;\n"
 
 TPC_PROCESS_EDIT_SQL = "-- TPC: edit only untouched future Processes; install once, no jobs changed by installation.\nbegin;\ncreate or replace function public.tpc_process_edit_lock_reason(job jsonb)\nreturns text language plpgsql immutable set search_path='' as $$\ndeclare meta jsonb:=coalesce(job->'step_progress','{}'::jsonb); item jsonb; seconds numeric;\nbegin\n if job is null or job='null'::jsonb then return 'Missing linked queue'; end if;\n if coalesce(job->>'status','') not like '%รอคิว%' then return 'Not waiting'; end if;\n if nullif(job->>'actual_finish','') is not null then return 'Actual Finish exists'; end if;\n if nullif(job->>'actual_start','') is not null then return 'Actual Start exists'; end if;\n if nullif(job->>'hold_started_at','') is not null or coalesce((job->>'paused_seconds')::numeric,0)<>0 then return 'Current pause timing exists'; end if;\n if jsonb_typeof(coalesce(meta->'steps','[]'::jsonb)) is distinct from 'array' then return 'Invalid Step timing'; end if;\n for item in select value from jsonb_array_elements(coalesce(meta->'steps','[]'::jsonb)) loop\n  if jsonb_typeof(item) is distinct from 'object' then return 'Invalid Step timing'; end if;\n  if nullif(item->>'started_at','') is not null or nullif(item->>'finished_at','') is not null\n     or nullif(item->>'pending_pause_started_at','') is not null or coalesce((item->>'paused_seconds')::numeric,0)<>0 then\n   return 'Current Step timing exists'; end if;\n end loop;\n if jsonb_typeof(coalesce(meta->'machine_time_segments','[]'::jsonb)) is distinct from 'array' then return 'Invalid machine timing'; end if;\n for item in select value from jsonb_array_elements(coalesce(meta->'machine_time_segments','[]'::jsonb)) loop\n  if jsonb_typeof(item) is distinct from 'object' then return 'Invalid machine timing'; end if;\n  seconds:=(item->>'net_seconds')::numeric;\n  if seconds is null or seconds<0 or seconds::text in ('NaN','Infinity','-Infinity') then return 'Invalid machine timing'; end if;\n  if seconds>0 then return 'Actual production on a previous machine'; end if;\n end loop;\n -- Cancelled Start and cancelled admin timing snapshots are retained audit history, not live production.\n return '';\nexception when invalid_text_representation or numeric_value_out_of_range then return 'Invalid timing data';\nend $$;\nrevoke all on function public.tpc_process_edit_lock_reason(jsonb) from public,anon,authenticated;\ncreate or replace function public.tpc_edit_pending_processes(p_data jsonb)\nreturns jsonb language plpgsql security definer set search_path='' set timezone='UTC' as $$\ndeclare\n c public.tpc_flow_cases; s public.tpc_flow_steps; old_s public.tpc_flow_steps;\n j public.cnc_jobs; expected_j public.cnc_jobs; proposed_j public.cnc_jobs;\n expected_s public.tpc_flow_steps; x jsonb; stage jsonb; patch jsonb;\n expected_ids bigint[]; keep_ids uuid[]; edit_ids uuid[]; target_ids bigint[];\n deleted_ids bigint[]; locked_seq integer:=0; seq integer; seen uuid[]:='{}';\n before_steps jsonb; before_jobs jsonb; calendar_snapshot jsonb; n integer;\n duration numeric; actor text:=nullif(btrim(p_data->>'actor'),'');\n reason text:=nullif(btrim(p_data->>'reason'),'');\nbegin\n if actor is null or reason is null then raise exception 'กรุณาระบุผู้แก้ไขและเหตุผล'; end if;\n if jsonb_typeof(p_data->'expected_jobs') is distinct from 'array'\n    or jsonb_typeof(p_data->'expected_steps') is distinct from 'array'\n    or jsonb_typeof(p_data->'steps') is distinct from 'array'\n    or jsonb_typeof(p_data->'patches') is distinct from 'array'\n    or jsonb_array_length(p_data->'steps') not between 0 and 100 then\n  raise exception 'ข้อมูลตรวจสอบก่อนแก้ไขไม่ครบ';\n end if;\n if abs(extract(epoch from ((clock_timestamp() at time zone 'Asia/Bangkok')-(p_data->>'preview_at')::timestamp)))>300\n    or p_data->>'preview_at' is null then raise exception 'ตัวอย่างเกิน 5 นาที กรุณาตรวจผลกระทบใหม่'; end if;\n lock table public.tpc_work_calendar_changes in share mode;\n select coalesce(jsonb_agg(jsonb_build_object('effective_date',effective_date::text,'mode',mode) order by effective_date),'[]'::jsonb)\n into calendar_snapshot from public.tpc_work_calendar_changes;\n if calendar_snapshot is distinct from p_data->'expected_calendar' then raise exception 'กะโรงงานเปลี่ยนแล้ว กรุณาตรวจผลกระทบใหม่'; end if;\n select array_agg((value->>'id')::bigint order by (value->>'id')::bigint) into expected_ids\n from jsonb_array_elements(p_data->'expected_jobs');\n if expected_ids is null or cardinality(expected_ids)<>(select count(distinct id) from unnest(expected_ids) id) then\n  raise exception 'รายการคิวตรวจสอบซ้ำหรือว่าง'; end if;\n -- Match Start/Finish lock order: jobs first, then the route. Any conflict rolls back the whole call.\n perform id from public.cnc_jobs where id=any(expected_ids) order by id for update;\n for x in select value from jsonb_array_elements(p_data->'expected_jobs') loop\n  select * into expected_j from jsonb_populate_record(null::public.cnc_jobs,x);\n  select * into j from public.cnc_jobs where id=expected_j.id;\n  if not found or to_jsonb(j) is distinct from to_jsonb(expected_j) then\n   raise exception 'คิว ID % เปลี่ยนหรือมีผู้กด Start แล้ว กรุณาตรวจผลกระทบใหม่',expected_j.id;\n  end if;\n end loop;\n if exists(select 1 from public.cnc_jobs where\n    (status like '%รอคิว%' or status like '%กำลังผลิต%' or status like '%พักงาน%' or status like '%รอวัสดุ%')\n    and not(id=any(expected_ids))) then raise exception 'มีคิวใหม่เข้ามาหลังตรวจผลกระทบ กรุณาคำนวณใหม่'; end if;\n select * into c from public.tpc_flow_cases where id=(p_data->>'case_id')::uuid for update;\n if not found or c.status not in ('producing','reworking') or c.status is distinct from p_data->>'expected_status'\n    or c.cycle is distinct from (p_data->>'expected_cycle')::integer then\n  raise exception 'สถานะ Drawing เปลี่ยนแล้ว กรุณาเปิดเส้นทางใหม่'; end if;\n perform id from public.tpc_flow_steps where case_id=c.id and cycle=c.cycle order by sequence for update;\n if (select count(*) from public.tpc_flow_steps where case_id=c.id and cycle=c.cycle)\n      <>jsonb_array_length(p_data->'expected_steps') then raise exception 'จำนวน Process เปลี่ยนแล้ว'; end if;\n for x in select value from jsonb_array_elements(p_data->'expected_steps') loop\n  select * into expected_s from jsonb_populate_record(null::public.tpc_flow_steps,x);\n  select * into s from public.tpc_flow_steps where id=expected_s.id and case_id=c.id and cycle=c.cycle;\n  if not found or to_jsonb(s) is distinct from to_jsonb(expected_s) then raise exception 'Process เปลี่ยนแล้ว กรุณาเปิดใหม่'; end if;\n end loop;\n for s in select * from public.tpc_flow_steps where case_id=c.id and cycle=c.cycle order by sequence loop\n  select * into j from public.cnc_jobs where id=s.job_id;\n  if not found or not(j.id=any(expected_ids)) then raise exception 'คิว Process ไม่ครบ กรุณาตรวจข้อมูล'; end if;\n  if s.finished_at is not null or public.tpc_process_edit_lock_reason(to_jsonb(j))<>''\n  then locked_seq:=greatest(locked_seq,s.sequence); end if;\n end loop;\n select array_agg(id) into edit_ids from public.tpc_flow_steps where case_id=c.id and cycle=c.cycle and sequence>locked_seq;\n if edit_ids is null then raise exception 'ไม่มี Process ที่ยังไม่เริ่มให้แก้ไข'; end if;\n -- Cancel the entire untouched suffix only with explicit QC handoff and a completed prefix.\n if jsonb_array_length(p_data->'steps')=0 then\n  if p_data->'cancel_remaining_to_qc' is distinct from 'true'::jsonb or locked_seq=0 then\n   raise exception 'ต้องยืนยันยกเลิกขั้นที่เหลือและมี Process ก่อนหน้าที่เสร็จจริงก่อนส่ง QC';\n  end if;\n  if exists(select 1 from public.tpc_flow_steps prefix_step left join public.cnc_jobs prefix_job on prefix_job.id=prefix_step.job_id\n    where prefix_step.case_id=c.id and prefix_step.cycle=c.cycle and prefix_step.sequence<=locked_seq\n      and (prefix_step.finished_at is null or prefix_job.id is null or prefix_job.status not like '%เสร็จสิ้น%' or prefix_job.actual_finish is null)) then\n   raise exception 'Process ก่อนหน้ายังไม่เสร็จจริง ส่ง QC ไม่ได้';\n  end if;\n elsif coalesce((p_data->>'cancel_remaining_to_qc')::boolean,false) then\n  raise exception 'ส่ง QC ได้เฉพาะเมื่อยกเลิกทุก Process ที่เหลือ';\n end if;\n seq:=locked_seq;\n for stage in select value from jsonb_array_elements(p_data->'steps') loop\n  seq:=seq+1;\n  if not((stage->>'id')::uuid=any(edit_ids)) or (stage->>'id')::uuid=any(seen)\n     or (stage->>'sequence')::integer is distinct from seq then raise exception 'ลำดับหรือรหัส Process ไม่ถูกต้อง'; end if;\n  seen:=array_append(seen,(stage->>'id')::uuid);\n  select * into s from public.tpc_flow_steps where id=(stage->>'id')::uuid;\n  if s.job_id is distinct from (stage->>'job_id')::bigint then raise exception 'รหัสคิวไม่ตรง Process'; end if;\n  duration:=(stage->>'setup_minutes')::numeric+(stage->>'basic_minutes')::numeric+(stage->>'program_minutes')::numeric;\n  if duration is null or duration::text in ('NaN','Infinity','-Infinity') or duration<=0 or duration>100000\n     or (stage->>'setup_minutes')::numeric<0 or (stage->>'basic_minutes')::numeric<0 or (stage->>'program_minutes')::numeric<0\n     or nullif(btrim(stage->>'name'),'') is null or nullif(btrim(stage->>'machine_name'),'') is null\n     or (stage->>'minutes') is null or abs(duration-(stage->>'minutes')::numeric)>0.0001 then raise exception 'นาทีหรือชื่อ Process ไม่ถูกต้อง'; end if;\n end loop;\n keep_ids:=seen;\n select coalesce(array_agg(job_id),'{}'::bigint[]) into target_ids from public.tpc_flow_steps where id=any(keep_ids);\n select coalesce(array_agg(job_id),'{}'::bigint[]) into deleted_ids from public.tpc_flow_steps where id=any(edit_ids) and not(id=any(keep_ids));\n if (select count(distinct (value->>'id')::bigint) from jsonb_array_elements(p_data->'patches'))<>jsonb_array_length(p_data->'patches') then\n  raise exception 'คิวที่จะปรับซ้ำกัน'; end if;\n -- Validate all patches before any mutation; actual timing/history fields are never accepted.\n for x in select value from jsonb_array_elements(p_data->'patches') loop\n  if not((x->>'id')::bigint=any(expected_ids)) or (x->>'id')::bigint=any(deleted_ids) then raise exception 'คิวที่จะปรับไม่ตรงตัวอย่าง'; end if;\n  select * into j from public.cnc_jobs where id=(x->>'id')::bigint;\n  patch:=x->'payload';\n  if jsonb_typeof(patch) is distinct from 'object' or public.tpc_process_edit_lock_reason(to_jsonb(j))<>'' then\n   raise exception 'แก้คิวที่เริ่มหรือเสร็จแล้วไม่ได้'; end if;\n  if j.id=any(target_ids) then\n   if (patch->'step_progress')->'cancelled_start_history' is distinct from j.step_progress->'cancelled_start_history'\n      or (patch->'step_progress')->'restart_history' is distinct from j.step_progress->'restart_history'\n      or (patch->'step_progress')->'machine_time_segments' is distinct from j.step_progress->'machine_time_segments' then\n    raise exception 'ประวัติเดิมต้องคงอยู่ ห้ามล้างประวัติเพื่อแก้ Process'; end if;\n   if patch-array['ready_at','baseline_ready_at','baseline_finish_at','machine_name','setup_mins','basic_hrs','prog_hrs','step_name','step_progress']<>'{}'::jsonb then raise exception 'พบข้อมูลนอกขอบเขต'; end if;\n   select value into stage from jsonb_array_elements(p_data->'steps') where (value->>'job_id')::bigint=j.id;\n   if patch->>'machine_name' is distinct from stage->>'machine_name'\n      or (patch->>'setup_mins')::numeric is distinct from (stage->>'setup_minutes')::numeric\n      or (patch->>'basic_hrs')::numeric is distinct from (stage->>'basic_minutes')::numeric\n      or (patch->>'prog_hrs')::numeric is distinct from (stage->>'program_minutes')::numeric then raise exception 'ค่าคิวไม่ตรง Process'; end if;\n  else\n   if patch-array['ready_at','baseline_ready_at','baseline_finish_at']<>'{}'::jsonb then raise exception 'คิวอื่นแก้ได้เฉพาะเวลาแผน'; end if;\n  end if;\n  if nullif(patch->>'baseline_ready_at','') is null or nullif(patch->>'baseline_finish_at','') is null\n     or nullif(patch->>'ready_at','') is null\n     or (patch->>'baseline_finish_at')::timestamp<=(patch->>'baseline_ready_at')::timestamp then raise exception 'เวลาคิวไม่ครบหรือไม่ถูกต้อง'; end if;\n end loop;\n if exists(select 1 from unnest(target_ids) id where not exists(\n      select 1 from jsonb_array_elements(p_data->'patches') AS patch_item(value) where (patch_item.value->>'id')::bigint=id)) then raise exception 'แผนคิว Process ไม่ครบ'; end if;\n select jsonb_agg(to_jsonb(archive_step) order by archive_step.sequence) into before_steps from public.tpc_flow_steps archive_step where archive_step.case_id=c.id and archive_step.cycle=c.cycle;\n select jsonb_agg(to_jsonb(archive_job) order by archive_job.id) into before_jobs from public.cnc_jobs archive_job where archive_job.id=any(expected_ids);\n -- Move only the editable suffix out of the unique sequence range, then set final order.\n update public.tpc_flow_steps set sequence=sequence+1000000 where id=any(edit_ids);\n delete from public.tpc_flow_steps where id=any(edit_ids) and not(id=any(keep_ids));\n perform set_config('tpc.deleting_unstarted_route',c.id::text,true);\n delete from public.cnc_jobs where id=any(deleted_ids) and flow_case_id=c.id;\n perform set_config('tpc.deleting_unstarted_route','',true);\n for stage in select value from jsonb_array_elements(p_data->'steps') loop\n  update public.tpc_flow_steps set sequence=(stage->>'sequence')::integer,name=stage->>'name',machine_name=stage->>'machine_name',\n    minutes=(stage->>'minutes')::numeric,setup_minutes=(stage->>'setup_minutes')::numeric,\n    basic_minutes=(stage->>'basic_minutes')::numeric,program_minutes=(stage->>'program_minutes')::numeric\n  where id=(stage->>'id')::uuid;\n end loop;\n for x in select value from jsonb_array_elements(p_data->'patches') loop\n  select * into j from public.cnc_jobs where id=(x->>'id')::bigint;\n  select * into proposed_j from jsonb_populate_record(j,x->'payload');\n  update public.cnc_jobs set ready_at=proposed_j.ready_at,baseline_ready_at=proposed_j.baseline_ready_at,\n    baseline_finish_at=proposed_j.baseline_finish_at,machine_name=proposed_j.machine_name,\n    setup_mins=proposed_j.setup_mins,basic_hrs=proposed_j.basic_hrs,prog_hrs=proposed_j.prog_hrs,\n    step_name=proposed_j.step_name,step_progress=proposed_j.step_progress where id=j.id;\n end loop;\n perform public.tpc_flow_sync_case(c.id);\n if jsonb_array_length(p_data->'steps')=0 then\n  perform public.tpc_flow_enqueue_qc(c.id);\n  if not exists(select 1 from public.tpc_flow_cases where id=c.id and status='waiting_qc')\n     or not exists(select 1 from public.tpc_department_work_orders where flow_case_id=c.id and flow_cycle=c.cycle and department='QC') then\n   raise exception 'ยังส่งรอตรวจ QC ไม่สำเร็จ ยกเลิกการบันทึกทั้งหมด';\n  end if;\n end if;\n insert into public.tpc_flow_events(case_id,cycle,event,details) values(c.id,c.cycle,'edit_pending_processes',\n   jsonb_build_object('actor',actor,'reason',reason,'before_steps',before_steps,'before_jobs',before_jobs,\n     'steps',p_data->'steps','cancel_remaining_to_qc',coalesce((p_data->>'cancel_remaining_to_qc')::boolean,false),'deleted_job_ids',to_jsonb(deleted_ids),'queue_changes',p_data->'patches'));\n return jsonb_build_object('ok',true,'case_id',c.id,'deleted_jobs',cardinality(deleted_ids),'updated_queues',jsonb_array_length(p_data->'patches'));\nend $$;\nrevoke all on function public.tpc_edit_pending_processes(jsonb) from public,anon,authenticated;\ngrant execute on function public.tpc_edit_pending_processes(jsonb) to service_role;\nnotify pgrst,'reload schema';\ncommit;\n"
+
+
+TPC_CANCEL_REMAINING_PROCESS_SQL = "-- TPC 282: cancel only the unstarted tail of a partly completed Process.\n-- Installation adds one service-role RPC; no production rows or existing functions change.\nbegin;\ncreate or replace function public.tpc_cancel_remaining_process_steps(p_data jsonb)\nreturns jsonb language plpgsql security definer set search_path='' set timezone='UTC' as $$\ndeclare\n c public.tpc_flow_cases; r public.tpc_flow_steps; expected_r public.tpc_flow_steps;\n j public.cnc_jobs; expected_j public.cnc_jobs; expected_c public.tpc_flow_cases;\n q public.tpc_department_work_orders; x jsonb; item jsonb; meta jsonb;\n kept jsonb:='[]'; removed jsonb:='[]'; history jsonb; entry jsonb;\n expected_ids bigint[]; actual_ids bigint[]; actual_steps uuid[]; expected_steps uuid[];\n idx integer; n integer; pos integer:=0; last_finish timestamp; prior_finish timestamp;\n started timestamp; finished timestamp; retained_name text; pause numeric;\n actor text:=nullif(btrim(p_data->>'actor'),''); reason text:=nullif(btrim(p_data->>'reason'),'');\n recorded_at timestamptz:=clock_timestamp(); new_status text; last_process boolean;\nbegin\n if actor is null or reason is null then raise exception 'กรุณาระบุชื่อผู้ยกเลิกและเหตุผล'; end if;\n if jsonb_typeof(p_data->'expected_case') is distinct from 'object'\n    or jsonb_typeof(p_data->'expected_jobs') is distinct from 'array'\n    or jsonb_typeof(p_data->'expected_steps') is distinct from 'array'\n    or jsonb_array_length(p_data->'expected_jobs')=0 then\n  raise exception 'ข้อมูลตรวจสอบก่อนยกเลิกไม่ครบ กรุณาโหลดใหม่'; end if;\n select array_agg((value->>'id')::bigint order by (value->>'id')::bigint) into expected_ids\n from jsonb_array_elements(p_data->'expected_jobs');\n if cardinality(expected_ids)<>(select count(distinct id) from unnest(expected_ids) id)\n    or array_position(expected_ids,null) is not null then raise exception 'รายการคิวตรวจสอบไม่ถูกต้อง'; end if;\n -- Same lock order as the existing Process editor: jobs, case, route.\n perform id from public.cnc_jobs where id=any(expected_ids) order by id for update;\n select * into c from public.tpc_flow_cases where id=(p_data->>'case_id')::uuid for update;\n select * into expected_c from jsonb_populate_record(null::public.tpc_flow_cases,p_data->'expected_case');\n if c.id is null or c.status not in ('producing','reworking')\n    or to_jsonb(c) is distinct from to_jsonb(expected_c) then\n  raise exception 'Drawing หรือรอบงานเปลี่ยนแล้ว กรุณาโหลดใหม่'; end if;\n perform id from public.tpc_flow_steps where case_id=c.id and cycle=c.cycle order by sequence for update;\n select array_agg(id order by id),array_agg(job_id order by job_id) into actual_steps,actual_ids\n from public.tpc_flow_steps where case_id=c.id and cycle=c.cycle;\n select array_agg((value->>'id')::uuid order by (value->>'id')::uuid) into expected_steps\n from jsonb_array_elements(p_data->'expected_steps');\n if actual_steps is distinct from expected_steps or actual_ids is distinct from expected_ids\n    or array_position(actual_ids,null) is not null then\n  raise exception 'เส้นทางหรือคิวเปลี่ยนแล้ว กรุณาโหลดใหม่'; end if;\n for x in select value from jsonb_array_elements(p_data->'expected_steps') loop\n  select * into expected_r from jsonb_populate_record(null::public.tpc_flow_steps,x);\n  select * into r from public.tpc_flow_steps where id=expected_r.id;\n  if to_jsonb(r) is distinct from to_jsonb(expected_r) then raise exception 'Process เปลี่ยนแล้ว กรุณาโหลดใหม่'; end if;\n end loop;\n for x in select value from jsonb_array_elements(p_data->'expected_jobs') loop\n  select * into expected_j from jsonb_populate_record(null::public.cnc_jobs,x);\n  select * into j from public.cnc_jobs where id=expected_j.id;\n  if not found or to_jsonb(j) is distinct from to_jsonb(expected_j) then\n   raise exception 'คิวเปลี่ยนหรือมีผู้กด Start แล้ว กรุณาโหลดใหม่'; end if;\n end loop;\n select * into r from public.tpc_flow_steps where id=(p_data->>'process_id')::uuid;\n if r.id is null or r.case_id is distinct from c.id or r.cycle is distinct from c.cycle\n    or r.finished_at is not null then raise exception 'ไม่พบ Process ที่ยังเปิดในรอบนี้'; end if;\n select * into j from public.cnc_jobs where id=r.job_id;\n if j.flow_case_id is distinct from c.id or j.plan_code is distinct from c.plan_code\n    or j.drawing_name is distinct from c.drawing_name or j.status not like '%รอคิว%'\n    or j.actual_start is null or j.actual_finish is not null or j.hold_started_at is not null then\n  raise exception 'ยกเลิกได้เมื่อทำบาง Step เสร็จและรอเริ่ม Step ถัดไปเท่านั้น'; end if;\n if exists(select 1 from public.tpc_flow_steps s join public.cnc_jobs work on work.id=s.job_id\n    where s.case_id=c.id and s.cycle=c.cycle and s.sequence<r.sequence\n      and (s.finished_at is null or work.status not like '%เสร็จสิ้น%' or work.actual_finish is null)) then\n  raise exception 'Process ก่อนหน้ายังไม่เสร็จจริง'; end if;\n if exists(select 1 from public.tpc_flow_steps s join public.cnc_jobs work on work.id=s.job_id\n    where s.case_id=c.id and s.cycle=c.cycle and s.sequence>r.sequence\n      and (s.finished_at is not null or work.status not like '%รอคิว%' or work.actual_start is not null\n        or work.actual_finish is not null or work.hold_started_at is not null\n        or coalesce(work.paused_seconds,0)<>0\n        or exists(select 1 from jsonb_array_elements(coalesce(work.step_progress->'steps','[]')) v\n          where nullif(v->>'started_at','') is not null or nullif(v->>'finished_at','') is not null))) then\n  raise exception 'Process ถัดไปมีการทำงานแล้ว ต้องตรวจเส้นทางก่อนยกเลิก'; end if;\n -- A previously deferred QC may remain, but a started or completed QC must never be changed.\n for q in select * from public.tpc_department_work_orders where flow_case_id=c.id\n   and flow_cycle=c.cycle and department='QC' for update loop\n  if q.status is distinct from '🟧 รอรับงาน' or q.actual_start is not null or q.actual_finish is not null then\n   raise exception 'QC เริ่มตรวจแล้ว ไม่สามารถยกเลิกจากหน้านี้'; end if;\n end loop;\n meta:=j.step_progress;\n if jsonb_typeof(meta->'steps') is distinct from 'array' then raise exception 'ข้อมูล Step ไม่ถูกต้อง'; end if;\n n:=jsonb_array_length(meta->'steps'); idx:=(meta->>'current_index')::integer;\n if idx is null or idx<1 or idx>=n or meta ? 'remaining_steps_cancellation' then\n  raise exception 'ไม่พบ Step ที่ยังไม่เริ่มให้ยกเลิก'; end if;\n for item in select value from jsonb_array_elements(meta->'steps') loop\n  if jsonb_typeof(item) is distinct from 'object' or nullif(btrim(item->>'name'),'') is null\n     or coalesce((item->>'timing_cancelled')::boolean,false) then raise exception 'ข้อมูล Step ไม่ถูกต้อง'; end if;\n  pause:=coalesce((item->>'paused_seconds')::numeric,0);\n  if pause<0 or pause::text in ('NaN','Infinity','-Infinity') then raise exception 'เวลาพัก Step ไม่ถูกต้อง'; end if;\n  if pos<idx then\n   started:=nullif(item->>'started_at','')::timestamp;\n   finished:=nullif(item->>'finished_at','')::timestamp;\n   if started is null or finished is null or finished<started\n      or (prior_finish is not null and started<prior_finish)\n      or finished>(clock_timestamp() at time zone 'Asia/Bangkok') then\n    raise exception 'เวลา Step ที่ทำแล้วไม่ครบหรือไม่ถูกต้อง กรุณาตรวจข้อมูล'; end if;\n   kept:=kept||jsonb_build_array(item); prior_finish:=finished; last_finish:=finished;\n  else\n   if nullif(item->>'started_at','') is not null or nullif(item->>'finished_at','') is not null or pause<>0 then\n    raise exception 'Step ที่จะยกเลิกมีการทำงานแล้ว กรุณาโหลดใหม่'; end if;\n   removed:=removed||jsonb_build_array(item);\n  end if;\n  pos:=pos+1;\n end loop;\n if last_finish<j.actual_start then raise exception 'เวลาจบส่วนที่ทำแล้วอยู่ก่อนเวลาเริ่มจริง'; end if;\n select string_agg(value->>'name',' → ' order by ordinality) into retained_name\n from jsonb_array_elements(kept) with ordinality;\n entry:=jsonb_build_object('recorded_at',recorded_at,'actor',actor,'reason',reason,\n   'process_id',r.id,'sequence',r.sequence,'job_id',j.id,'original_step_name',j.step_name,\n   'completed_steps',kept,'cancelled_steps',removed,'last_actual_finish',last_finish,'before_job',to_jsonb(j));\n -- Keep every earned Step byte-for-byte. Cancelled Steps have no invented Start/Finish.\n -- Job finish is the existing last real Step finish, never the cancellation time.\n update public.cnc_jobs set status='🟩 เสร็จสิ้นแล้ว',actual_finish=last_finish,\n   step_name=retained_name,step_progress=meta||jsonb_build_object('steps',kept,'current_index',idx-1,\n     'remaining_steps_cancellation',entry) where id=j.id;\n -- Existing route triggers close this Process and release the next Process / QC.\n perform public.tpc_flow_sync_case(c.id);\n select not exists(select 1 from public.tpc_flow_steps where case_id=c.id and cycle=c.cycle\n   and finished_at is null) into last_process;\n if last_process then\n  perform public.tpc_flow_enqueue_qc(c.id);\n  if not exists(select 1 from public.tpc_flow_cases where id=c.id and status='waiting_qc')\n     or not exists(select 1 from public.tpc_department_work_orders where flow_case_id=c.id\n       and flow_cycle=c.cycle and department='QC' and status='🟧 รอรับงาน' and actual_start is null) then\n   raise exception 'ยังส่งรอตรวจ QC ไม่สำเร็จ ยกเลิกการบันทึกทั้งหมด'; end if;\n  update public.tpc_department_work_orders set details=coalesce(details,'')||E'\\n'||\n    'ยกเลิก Step ที่เหลือของ Process '||r.sequence||': '||\n    (select string_agg(value->>'name',' → ' order by ordinality) from jsonb_array_elements(removed) with ordinality)||\n    ' | เหตุผล: '||reason||' | ผู้ยกเลิก: '||actor\n  where flow_case_id=c.id and flow_cycle=c.cycle and department='QC';\n end if;\n if not exists(select 1 from public.tpc_flow_steps where id=r.id and finished_at=last_finish) then\n  raise exception 'ยังปิดเฉพาะส่วนที่ทำแล้วไม่สำเร็จ ยกเลิกการบันทึกทั้งหมด'; end if;\n insert into public.tpc_flow_events(case_id,cycle,event,details)\n values(c.id,c.cycle,'cancel_remaining_process_steps',entry||jsonb_build_object('before_process',to_jsonb(r)));\n select status into new_status from public.tpc_flow_cases where id=c.id;\n return jsonb_build_object('ok',true,'job_id',j.id,'case_id',c.id,'status',new_status,\n   'cancelled_step_count',jsonb_array_length(removed),'last_actual_finish',last_finish);\nend $$;\nrevoke all on function public.tpc_cancel_remaining_process_steps(jsonb) from public,anon,authenticated;\ngrant execute on function public.tpc_cancel_remaining_process_steps(jsonb) to service_role;\nnotify pgrst,'reload schema';\ncommit;\nselect to_regprocedure('public.tpc_cancel_remaining_process_steps(jsonb)') is not null as cancel_remaining_steps_installed;\n"
+
+def process_remaining_cancel_context(job):
+    """Only a completed prefix followed by an entirely unstarted tail is cancellable."""
+    import math
+    if not job or "รอคิว" not in safe_str(job.get("status")) or not job.get("actual_start"):
+        return None
+    if job.get("actual_finish") or job.get("hold_started_at"):
+        return None
+    meta = production_schedule_metadata(job)
+    steps, index = meta.get("steps"), meta.get("current_index")
+    if (not isinstance(steps, list) or not isinstance(index, int) or isinstance(index, bool)
+            or not 0 < index < len(steps) or meta.get("remaining_steps_cancellation")):
+        return None
+    prior_finish = None
+    for position, step in enumerate(steps):
+        if not isinstance(step, dict) or not safe_str(step.get("name")) or step.get("timing_cancelled"):
+            return None
+        try:
+            pause = float(step.get("paused_seconds") or 0)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(pause) or pause < 0:
+            return None
+        if position < index:
+            start, finish = first_valid_datetime(step.get("started_at")), first_valid_datetime(step.get("finished_at"))
+            if start is None or finish is None or finish < start or (prior_finish is not None and start < prior_finish):
+                return None
+            prior_finish = finish
+        elif step.get("started_at") or step.get("finished_at") or pause:
+            return None
+    started = first_valid_datetime(job.get("actual_start"))
+    if started is None or prior_finish < started:
+        return None
+    return {"completed_steps": steps[:index], "cancelled_steps": steps[index:], "last_actual_finish": prior_finish}
+
+
+def render_process_remaining_cancel(case, current, raw_jobs, prefix):
+    """A separate, explicit cancellation action; never unlock worked Processes for deletion."""
+    by_id = {safe_int(job.get("id")): job for job in raw_jobs}
+    choices = {str(item["id"]): (item, by_id.get(safe_int(item.get("job_id")))) for item in current
+               if not item.get("finished_at") and process_remaining_cancel_context(by_id.get(safe_int(item.get("job_id"))))}
+    if not choices:
+        return False
+    st.markdown("**ยกเลิกเฉพาะ Step ที่เหลือของ Process ที่ทำไปบางส่วนแล้ว**")
+    chosen = st.selectbox("เลือก Process ที่ต้องการยกเลิกส่วนที่เหลือ", list(choices), key=prefix+"_remaining_process",
+                          format_func=lambda value: f"ลำดับ {choices[value][0]['sequence']} | {choices[value][0]['name']} | {choices[value][1]['machine_name']}")
+    route, job = choices[chosen]
+    context = process_remaining_cancel_context(job)
+    rows = []
+    for status, items in (("เก็บประวัติส่วนที่ทำเสร็จ", context["completed_steps"]),
+                          ("จะยกเลิก — ยังไม่ได้เริ่ม", context["cancelled_steps"])):
+        for step in items:
+            rows.append({"Step": step["name"], "ผลหลังยืนยัน": status,
+                         "เริ่มจริง": flow_display_time(step.get("started_at")),
+                         "จบจริง": flow_display_time(step.get("finished_at"))})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    has_next = any(item["sequence"] > route["sequence"] for item in current)
+    st.caption("เก็บใบงานเดิม เวลาเริ่ม และเวลา Step ที่ทำเสร็จไว้ ปิดส่วนที่ทำแล้วด้วยเวลาจบจริงของ Step สุดท้ายที่ทำเสร็จ ไม่ใช้เวลาที่กดยกเลิก และไม่สร้างเวลาให้ Step ที่ยกเลิก")
+    st.info("หลังยกเลิก จะปล่อย Process ถัดไปตามเส้นทางเดิม" if has_next else
+            "หลังยกเลิกส่วนที่เหลือของ Process สุดท้าย จะส่ง Drawing ไปรอตรวจ QC ยังไม่ถือว่า QC ผ่าน")
+    snapshots = [by_id.get(safe_int(item.get("job_id"))) for item in current]
+    if any(snapshot is None for snapshot in snapshots):
+        st.error("อ่านคิวในเส้นทางไม่ครบ กรุณาโหลดใหม่ก่อนยกเลิก")
+        return True
+    signature = hashlib.sha256(json.dumps([case, current, snapshots], sort_keys=True, default=str).encode()).hexdigest()[:16]
+    with st.form(f"{prefix}_cancel_remaining_{chosen}_{signature}"):
+        actor = st.text_input("ชื่อผู้ยกเลิกส่วนที่เหลือ")
+        reason = st.text_area("เหตุผลที่ยกเลิก Step ที่เหลือ")
+        confirmed = st.checkbox("ยืนยันยกเลิกเฉพาะ Step ที่ยังไม่เริ่ม และเก็บประวัติส่วนที่ทำแล้วทั้งหมด")
+        submitted = st.form_submit_button("ยืนยันยกเลิกเฉพาะส่วนที่เหลือ", type="primary")
+    if not submitted:
+        return True
+    if st.session_state.get("user_role") != "admin":
+        st.error("ต้องใช้สิทธิ์ผู้ดูแล")
+        return True
+    if not actor.strip() or not reason.strip() or not confirmed:
+        st.warning("กรุณาระบุชื่อ เหตุผล และติ๊กยืนยันรายการก่อนยกเลิก")
+        return True
+    try:
+        response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/rpc/tpc_cancel_remaining_process_steps",
+                                 headers=flow_api_headers(write=True), json={"p_data": {
+                                     "case_id": case["id"], "process_id": chosen, "expected_case": case,
+                                     "expected_steps": current, "expected_jobs": snapshots,
+                                     "actor": actor.strip(), "reason": reason.strip()}}, timeout=40)
+        try:
+            result = response.json()
+        except ValueError:
+            result = {}
+        result = result if isinstance(result, dict) else {}
+        if response.status_code != 200:
+            if response.status_code == 404 or result.get("code") == "PGRST202":
+                st.error("ยังไม่ได้ติดตั้งการยกเลิกส่วนที่เหลือ กรุณารัน TPC_Cancel_Remaining_Process_Steps.sql ให้ได้ cancel_remaining_steps_installed = true แล้วโหลดหน้าใหม่")
+            else:
+                st.error("ยังยกเลิกไม่สำเร็จ: " + safe_str(result.get("message"), "กรุณาโหลดสถานะล่าสุดก่อนลองใหม่")[:600])
+            return True
+        if (result.get("ok") is not True or safe_int(result.get("job_id")) != safe_int(job["id"])
+                or str(result.get("case_id")) != str(case["id"])
+                or safe_int(result.get("cancelled_step_count")) != len(context["cancelled_steps"])):
+            st.error("ยังยืนยันผลไม่ได้ กรุณาโหลดสถานะและประวัติล่าสุดก่อนทำซ้ำ")
+            return True
+        st.cache_data.clear()
+        st.session_state["_flow_notice"] = "ยกเลิกเฉพาะ Step ที่เหลือแล้ว เก็บประวัติและเวลาที่ทำจริงไว้ พร้อมปรับคิวตามเส้นทางเดิม"
+        st.rerun(scope="app")
+    except (requests.RequestException, ValueError):
+        st.error("ยังยืนยันผลไม่ได้ กรุณาโหลดสถานะและประวัติล่าสุดก่อนทำซ้ำ")
+    return True
+
 
 
 def process_job_edit_lock_reason(job):
@@ -15763,7 +15890,7 @@ def render_process_route_editor(case, steps, prefix, *, opened=False):
             original_rows.append({"แผน":case["plan_code"], "Drawing":case["drawing_name"],
                                   "รอบงาน":"ผลิตครั้งแรก" if safe_int(item.get("cycle")) == 0 else f"แก้ไขครั้งที่ {item['cycle']}",
                                   "ลำดับเดิม":item["sequence"], "Process เดิม":item["name"], "ขั้นตอนย่อยเดิม":safe_str(job.get("step_name"), item["name"]), "เครื่องเดิม":item["machine_name"],
-                                  "นาทีรวมเดิม":item["minutes"], "สถานะ":safe_str(job.get("status"), "ยังไม่เข้าคิว"),
+                                  "นาทีรวมเดิม":item["minutes"], "สถานะ":("เก็บส่วนที่ทำเสร็จ — ยกเลิก Step ที่เหลือแล้ว" if production_schedule_metadata(job).get("remaining_steps_cancellation") else safe_str(job.get("status"), "ยังไม่เข้าคิว")),
                                   "เริ่มตามคิว":flow_display_time(planned_start), "จบตามคิว":flow_display_time(planned_finish),
                                   "เริ่มจริง":flow_display_time(job.get("actual_start")), "จบจริง":flow_display_time(job.get("actual_finish")),
                                   "แก้ไขได้หรือไม่":"แก้ไขได้ — รอคิวและไม่มีเวลาผลิตจริง" if can_edit else "ล็อกเพื่อรักษาข้อมูลการทำงาน",
@@ -15772,9 +15899,12 @@ def render_process_route_editor(case, steps, prefix, *, opened=False):
         st.caption("ตารางด้านบนเป็นข้อมูลที่บันทึกไว้เดิม การเปลี่ยนเครื่องหรือติ๊กเลือกลบด้านล่างยังไม่แก้ข้อมูลจนกดยืนยันบันทึก")
         st.markdown("**2. แก้ไขเฉพาะ Process ที่ระบุผิด**")
         st.caption("แสดงเฉพาะ Process ที่แก้ไขได้จากตาราง 1 • งานรอคิวที่ยกเลิก Start ผิดแล้ว หรือมีประวัติย้ายเครื่องแต่ไม่มีเวลาผลิตจริง แก้ไขได้โดยเก็บประวัติเดิม • ขั้นที่ล็อกดูเหตุผลในตาราง 1")
+        has_remaining_cancel = render_process_remaining_cancel(case, current, raw_jobs, key)
         if not editable:
-            st.info("ไม่มี Process ที่ยังไม่เริ่มให้แก้ไขในรอบนี้")
+            if not has_remaining_cancel:
+                st.info("ไม่มี Process ที่ยังไม่เคยเริ่มให้แก้ไขหรือลบทั้งรายการ ดูเหตุผลที่ล็อกในตาราง 1")
             return
+        st.markdown("**แก้ไข / ลบทั้ง Process ที่ยังไม่เริ่ม**")
         rows = [{"รหัส Process": str(item["id"]), "แผน":case["plan_code"], "Drawing":case["drawing_name"], "เครื่องเดิม":item["machine_name"], "ลำดับใหม่": item["sequence"], "Process": item["name"],
                  "เครื่องจักร": item["machine_name"], "Setup (นาที)": float(item.get("setup_minutes") or 0),
                  "Basic (นาที)": float(item.get("basic_minutes") or 0),
@@ -15841,6 +15971,8 @@ TPC_SHOP_UNDO_FINISH_SQL = "-- Admin-only undo of a mistaken shop Finish. Existi
 
 def shop_finish_undo_candidate(job):
     meta = production_schedule_metadata(job)
+    if meta.get("remaining_steps_cancellation"):
+        return False
     steps = meta.get("steps") or []
     if "เสร็จสิ้น" in safe_str(job.get("status")):
         return bool(job.get("actual_start") and job.get("actual_finish"))
@@ -15913,6 +16045,7 @@ def render_flow_installation_downloads(prefix):
         ("แก้เวลาและนาทีผู้ดูแลแบบบันทึกพร้อมกัน", TPC_ADMIN_TIMING_UPDATE_SQL, "TPC_Admin_Timing_Update.sql"),
         ("ซิงก์เครื่องคิวงานกับเส้นทางผลิต และปรับรายการค้างที่ยังไม่เสร็จ", TPC_ROUTE_MACHINE_SYNC_SQL, "TPC_Route_Machine_Sync.sql"),
         ("แก้ไข/ลบ Process ที่ยังไม่เริ่ม พร้อมปรับคิว", TPC_PROCESS_EDIT_SQL, "TPC_Process_Edit_Setup.sql"),
+        ("ยกเลิกเฉพาะ Step ที่เหลือ เก็บประวัติส่วนที่ทำแล้ว", TPC_CANCEL_REMAINING_PROCESS_SQL, "TPC_Cancel_Remaining_Process_Steps.sql"),
         ("แก้ผล QC ผ่านที่กดผิด พร้อมจัดคิวแก้ไข", TPC_QC_CORRECTION_SQL, "TPC_QC_NG_Correction_Fix.sql"),
         ("แจ้ง NG สำหรับผู้ปฏิบัติงาน QC", TPC_OPERATOR_NG_SQL, "TPC_Operator_QC_NG_Setup.sql"),
         ("ยกเลิก Finish ผิดหน้าเครื่อง และคืนคิวผลิตเดิม", TPC_SHOP_UNDO_FINISH_SQL, "TPC_Shop_Undo_Finish_Setup.sql"),
@@ -19831,7 +19964,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
 
                     if is_admin and history_archive_access:
                         edited_fin = st.data_editor(
-                            fin_display_df,
+                            fin_display_df.drop(columns=["เริ่มพักจริง", "เวลาพักสะสม (วินาที)", "ติดตาม Step", "flow_case_id", "created_at"], errors="ignore"),
                             key="editor_finished_jobs_history",
                             column_order=[
                                 "แผนงาน", "ชื่อ Drawing.", "จำนวน", "วัสดุ", "ขั้นตอน (Step)", "Process",
@@ -19885,7 +20018,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                             st.rerun()
                     else:
                         st.dataframe(
-                            fin_display_df[[c for c in fin_display_df.columns if c not in ["ID", "ลบประวัติ"]]],
+                            fin_display_df[[c for c in fin_display_df.columns if c not in ["ID", "ลบประวัติ", "เริ่มพักจริง", "เวลาพักสะสม (วินาที)", "ติดตาม Step", "flow_case_id", "created_at"]]],
                             column_config={
                                 "แผนงาน": st.column_config.TextColumn("แผนงาน", width=85),
                                 "ชื่อ Drawing.": st.column_config.TextColumn("ชื่อ Drawing.", width=190),
