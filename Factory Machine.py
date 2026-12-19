@@ -5360,9 +5360,23 @@ def render_plan_delay_grouped_table(rows,columns):
 
 
 
+def plan_delay_visible_drawing_details(report,plan_key):
+    """Hide a completed Drawing as a whole, retaining earned Steps of any open Drawing."""
+    selected=[row for row in report["facts"] if row["_plan_key"]==plan_key]
+    facts=[]
+    for group in group_plan_delay_drawings(selected):
+        if all("เสร็จสิ้น" in safe_str(row.get("สถานะ")) for row in group):
+            continue
+        facts.extend(group)
+    job_ids={safe_int(row.get("รหัสใบงาน"),0) for row in facts}
+    steps=[row for row in report["steps"].get(plan_key,[]) if safe_int(row.get("รหัสใบงาน"),0) in job_ids]
+    return facts,steps
+
+
+
 def build_plan_delay_print_document(report, plan_key, pause_events=()):
     summary=next(r for r in report["summary"] if r["_plan_key"]==plan_key)
-    facts=[r for r in report["facts"] if r["_plan_key"]==plan_key]
+    facts,steps=plan_delay_visible_drawing_details(report,plan_key)
     esc=lambda value:html.escape("—" if value is None or pd.isna(value) else str(value))
     def table(rows,columns):
         display=plan_delay_display(rows,columns)
@@ -5370,7 +5384,6 @@ def build_plan_delay_print_document(report, plan_key, pause_events=()):
             '<tr>'+''.join('<td>'+esc(r[c])+'</td>' for c in columns)+'</tr>' for r in display.to_dict('records'))+'</tbody></table>'
     overview=table([summary],["แผนงาน","สถานะแผน","กำหนดจบ Production","จบจริง/คาดจบแผน","เกินกำหนด (ชม.ทำงาน)","เกินกำหนด (ชม.ปฏิทิน)","ผลประเมิน"])
     detail=build_plan_delay_grouped_table(facts,["Drawing","ลำดับ Process","Process","เครื่อง","สถานะ","จบอ้างอิง","จบจริง/คาดจบ","ช้าจบ Process (ชม.ทำงาน)","ความเชื่อมโยง"],include_evidence=True)
-    steps=report["steps"].get(plan_key,[])
     step_html='<h2>เวลาที่บันทึกราย Step</h2>'+build_plan_delay_grouped_table(steps,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"]) if steps else ''
     pause_html='<h2>ประวัติพัก / ทำงานต่อที่บันทึกไว้</h2>'+table(pause_events,["วันเวลา","Drawing","Step","เครื่อง","เหตุการณ์","เหตุผลที่บันทึก","หมายเหตุ"]) if pause_events else ''
     return '''<!doctype html><html lang="th"><meta charset="utf-8"><title>TPC สรุปความล่าช้ารายแผน</title>
@@ -5431,13 +5444,16 @@ def render_plan_delay_module(source,prefix,compact=False,precomputed_chain=None)
         st.markdown("**"+summary["แผนงาน"]+" — "+summary["สถานะแผน"]+"**")
         st.write(summary["สรุปรายแผน"])
         st.caption("จุดที่ต้องติดตามอ้างอิงจากคิวและเส้นทางผลิต ไม่ใช่การยืนยันสาเหตุหน้างาน • ชั่วโมงช้าราย Process อาจซ้อนกัน จึงไม่นำมาบวกเป็นยอดช้าแผน • วันจบผลิตไม่รวมระยะเวลาตรวจ QC และงานจ้างภายนอกที่ยังไม่ยืนยัน")
-        facts=[r for r in report["facts"] if r["_plan_key"]==selected]
+        facts,step_rows=plan_delay_visible_drawing_details(report,selected)
         columns=["Drawing","ลำดับ Process","Process","เครื่อง","สถานะ","เริ่มอ้างอิง","จบอ้างอิง","เริ่มจริง","จบจริง/คาดจบ",
                  "ช้าจบ Process (ชม.ทำงาน)","เริ่มช้า (ชม.ทำงาน)","รอเริ่มหลังอ้างอิง (ชม.ทำงาน)","ผลิตเกินมาตรฐาน (ชม.ทำงาน)",
                  "พักสะสม (ชม.ทำงาน)","รอระหว่าง Step (ชม.ทำงาน)","ความเชื่อมโยง","หลักฐานที่พบ","สาเหตุหน้างาน","ข้อมูลต้องตรวจ"]
-        render_plan_delay_grouped_table(facts,columns)
+        st.caption("ซ่อน Drawing ที่ทุก Process เสร็จแล้ว • Drawing ที่ยังค้างจะแสดงขั้นตอนก่อนหน้าครบ")
+        if facts:
+            render_plan_delay_grouped_table(facts,columns)
+        else:
+            st.info("Drawing ในแผนนี้เสร็จครบทุกขั้นตอนแล้ว")
         with st.expander("ดูเวลาที่บันทึกราย Step รวมขั้นตอนที่ทำเสร็จแล้ว"):
-            step_rows=report["steps"].get(selected,[])
             if step_rows:
                 render_plan_delay_grouped_table(step_rows,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"])
                 st.caption("เวลาแผนบันทึกในระดับ Process จึงไม่แบ่งเวลาแผนเท่า ๆ กันให้ Step และไม่ใช้เวลาจริงราย Step ยืนยันว่า Step ใดผลิตเกินแผนเมื่อไม่มีแผนแยก")
@@ -7309,12 +7325,12 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
                 if mobile_view else (
                 dict(orientation="h", yanchor="top", y=-0.14, xanchor="left", x=0, font=dict(size=10))
                 if tablet_view else
-                dict(orientation="h", yanchor="bottom", y=1.12, xanchor="left", x=0)
+                dict(orientation="h", yanchor="top", y=1, yref="container", xanchor="left", x=0)
                 )
             ),
             margin=(
                 dict(l=5, r=5, t=45, b=90) if mobile_view else
-                (dict(l=10, r=10, t=60, b=75) if tablet_view else dict(l=20, r=20, t=105, b=25))
+                (dict(l=10, r=10, t=60, b=75) if tablet_view else dict(l=20, r=20, t=65, b=25))
             ),
             plot_bgcolor="#FFFFFF",
             paper_bgcolor="#FFFFFF",
