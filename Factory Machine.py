@@ -5220,7 +5220,8 @@ def build_plan_delay_report(source, masters, forecast, now):
         provisional=incomplete or unknown>0 or any(r["_lower_bound"] for r in items)
         calendar=max(0.0,(end-due).total_seconds()/3600) if end is not None and due is not None else None
         working=hours(due,end) if end is not None and due is not None else None
-        has_open=any(not r["_complete"] for r in items)
+        # Activity is a queue status, not the completeness of historical timing data.
+        has_open=any(r["_active"] for r in items)
         signal=any(r["_signal"] for r in items)
         if calendar is not None and calendar>0:
             state="เกินกำหนด Production" if not has_open else "คาดเกินกำหนด Production"
@@ -5345,18 +5346,21 @@ def render_plan_delay_module(source,prefix,compact=False,precomputed_chain=None)
                 st.session_state[prefix+"_details"]=True
             if not st.session_state.get(prefix+"_details"):
                 return
-        scope=st.selectbox("กลุ่มแผนที่ต้องการดู",["แผนที่ยังมีงานค้าง","ทุกแผน รวมประวัติผลิตเสร็จ","แผนผลิตเสร็จแล้ว"],key=prefix+"_scope")
-        subset=[r for r in report["summary"] if scope.startswith("ทุกแผน") or r["_open"]==(scope=="แผนที่ยังมีงานค้าง")]
+        st.caption("แสดงเฉพาะแผนที่ยังมีคิวรอผลิต กำลังผลิต หรือพัก/รอวัสดุในระบบ")
+        subset=list(active)
         state=st.selectbox("กรองผลประเมินแผน",["ทั้งหมด","เกินกำหนด Production","มีขั้นตอนช้า","ข้อมูลต้องตรวจสอบ"],key=prefix+"_state")
         subset=[r for r in subset if state=="ทั้งหมด" or (r["_late"] if state=="เกินกำหนด Production" else r["_risk"] if state=="มีขั้นตอนช้า" else r["_incomplete"])]
         if not subset:
             st.info("ไม่พบแผนตามตัวกรองนี้");return
         st.dataframe(plan_delay_display(subset,overview_columns+["กำหนดจบ Production","จบจริง/คาดจบแผน"]),hide_index=True,use_container_width=True)
         lookup={r["_plan_key"]:r for r in subset}
-        select_key=prefix+"_plan"
+        select_key=prefix+"_active_plan_v284"
         if st.session_state.get(select_key) not in lookup:
             st.session_state[select_key]=next(iter(lookup))
-        selected=st.selectbox("เลือกแผนเพื่อดู Drawing / Process ที่ล่าช้า",list(lookup),format_func=lambda k:lookup[k]["แผนงาน"],key=select_key)
+        selected=st.selectbox("เลือกแผนเพื่อดู Drawing / Process ที่ล่าช้า",list(lookup),format_func=lambda k:lookup.get(k,next(iter(lookup.values())))["แผนงาน"],key=select_key)
+        # A stale fragment selection must never render a plan outside the active result.
+        if selected not in lookup:
+            selected=next(iter(lookup))
         summary=lookup[selected]
         st.markdown("**"+summary["แผนงาน"]+" — "+summary["สถานะแผน"]+"**")
         st.write(summary["สรุปรายแผน"])
