@@ -5290,6 +5290,76 @@ def fetch_plan_delay_pause_events(plan):
         return [],"ยังอ่านประวัติพักของแผนนี้ไม่ได้ รายงานเวลายังใช้ได้ แต่ยังยืนยันเหตุผลหน้างานไม่ได้"
 
 
+def group_plan_delay_drawings(rows):
+    """Group whole Drawing blocks in first-seen order, preserving every Process row."""
+    groups, positions = [], {}
+    for index,row in enumerate(rows):
+        drawing=safe_str(row.get("Drawing"))
+        plan=safe_str(row.get("แผนงาน")) or safe_str(row.get("_plan_key"))
+        # An unidentified Drawing must not combine unrelated jobs into one apparent Drawing.
+        key=(plan,drawing) if drawing not in ("","—","-") else (plan,None,index)
+        if key not in positions:
+            positions[key]=len(groups)
+            groups.append([])
+        groups[positions[key]].append(row)
+    return groups
+
+
+def build_plan_delay_grouped_table(rows,columns,include_evidence=False):
+    """True HTML rowspans, shared by screen and print; all values are escaped."""
+    if not columns or columns[0]!="Drawing":
+        raise ValueError("ตารางรวม Drawing ต้องเริ่มด้วยคอลัมน์ Drawing")
+    def esc(value,column=""):
+        if value is None or pd.isna(value):
+            return "—"
+        if isinstance(value,float):
+            value=str(int(value)) if column=="ลำดับ Process" and value.is_integer() else f"{value:,.2f}"
+        return html.escape(str(value))
+    header='<thead><tr>'+''.join('<th scope="col">'+esc(c)+'</th>' for c in columns)+'</tr></thead>'
+    bodies=[]
+    for group in group_plan_delay_drawings(rows):
+        displayed=plan_delay_display(group,columns).to_dict("records")
+        physical_rows=len(group)*(2 if include_evidence else 1)
+        body=[]
+        for index,(row,visible) in enumerate(zip(group,displayed)):
+            cells=[]
+            if index==0:
+                cells.append('<td class="tpc-delay-drawing-cell" rowspan="'+str(physical_rows)+'">'+esc(visible.get("Drawing"))+'</td>')
+            for column in columns[1:]:
+                wrap=column in ("Process","ความเชื่อมโยง","หลักฐานที่พบ","สาเหตุหน้างาน","ข้อมูลต้องตรวจ")
+                cells.append('<td'+(' class="tpc-delay-wrap"' if wrap else '')+'>'+esc(visible.get(column),column)+'</td>')
+            body.append('<tr class="tpc-delay-process-row">'+''.join(cells)+'</tr>')
+            if include_evidence:
+                metrics=["เริ่มช้า (ชม.ทำงาน)","รอเริ่มหลังอ้างอิง (ชม.ทำงาน)","ผลิตเกินมาตรฐาน (ชม.ทำงาน)","พักสะสม (ชม.ทำงาน)","รอระหว่าง Step (ชม.ทำงาน)"]
+                values=plan_delay_display([row],metrics).to_dict("records")[0]
+                evidence='<div>'+ ' • '.join('<b>'+esc(c)+':</b> '+esc(values.get(c)) for c in metrics)+'</div>'
+                evidence+='<div><b>หลักฐาน:</b> '+esc(row.get("หลักฐานที่พบ"))+'</div>'
+                evidence+='<div><b>สาเหตุหน้างาน:</b> '+esc(row.get("สาเหตุหน้างาน"))+'</div>'
+                if safe_str(row.get("ข้อมูลต้องตรวจ")):
+                    evidence+='<div><b>ข้อมูลต้องตรวจ:</b> '+esc(row.get("ข้อมูลต้องตรวจ"))+'</div>'
+                body.append('<tr class="tpc-delay-evidence-row"><td colspan="'+str(max(1,len(columns)-1))+'">'+evidence+'</td></tr>')
+        bodies.append('<tbody class="tpc-delay-drawing-group">'+''.join(body)+'</tbody>')
+    return '<table class="tpc-delay-drawing-table">'+header+''.join(bodies)+'</table>'
+
+
+def render_plan_delay_grouped_table(rows,columns):
+    document=build_plan_delay_grouped_table(rows,columns)
+    style='''<style>
+    .tpc-delay-group-scroll{max-height:520px;overflow:auto;width:100%;border:1px solid #788596;border-radius:9px;background:#fff;color:#0f172a;isolation:isolate}
+    .tpc-delay-group-scroll .tpc-delay-drawing-table{border-collapse:separate;border-spacing:0;width:max-content;min-width:100%;font-family:Tahoma,sans-serif;font-size:13px;color:#0f172a;line-height:1.45}
+    .tpc-delay-group-scroll th,.tpc-delay-group-scroll td{border-right:1px solid #a4afbd;border-bottom:1px solid #a4afbd;padding:8px 10px;text-align:left;vertical-align:top;min-width:130px;max-width:230px;white-space:nowrap;color:#0f172a}
+    .tpc-delay-group-scroll thead th{position:sticky;top:0;z-index:2;background:#cdd9e7;color:#152b46;white-space:normal;font-weight:700}
+    .tpc-delay-group-scroll thead th:first-child{left:0;z-index:3;min-width:220px;max-width:260px}
+    .tpc-delay-group-scroll tbody:nth-of-type(odd) td{background:#f1f5fa}
+    .tpc-delay-group-scroll tbody:nth-of-type(even) td{background:#fff}
+    .tpc-delay-group-scroll .tpc-delay-drawing-cell{position:sticky;left:0;z-index:1;vertical-align:middle;min-width:220px;max-width:260px;font-weight:700;white-space:normal;overflow-wrap:anywhere;border-right:2px solid #788596}
+    .tpc-delay-group-scroll .tpc-delay-wrap{min-width:220px;max-width:420px;white-space:normal;overflow-wrap:anywhere}
+    .tpc-delay-group-scroll tbody+tbody tr:first-child td{border-top:2px solid #788596}
+    </style>'''
+    st.markdown(style+'<div class="tpc-delay-group-scroll" role="region" aria-label="รายละเอียด Process รวมชื่อ Drawing" tabindex="0">'+document+'</div>',unsafe_allow_html=True)
+
+
+
 def build_plan_delay_print_document(report, plan_key, pause_events=()):
     summary=next(r for r in report["summary"] if r["_plan_key"]==plan_key)
     facts=[r for r in report["facts"] if r["_plan_key"]==plan_key]
@@ -5299,16 +5369,12 @@ def build_plan_delay_print_document(report, plan_key, pause_events=()):
         return '<table><thead><tr>'+''.join('<th>'+esc(c)+'</th>' for c in columns)+'</tr></thead><tbody>'+''.join(
             '<tr>'+''.join('<td>'+esc(r[c])+'</td>' for c in columns)+'</tr>' for r in display.to_dict('records'))+'</tbody></table>'
     overview=table([summary],["แผนงาน","สถานะแผน","กำหนดจบ Production","จบจริง/คาดจบแผน","เกินกำหนด (ชม.ทำงาน)","เกินกำหนด (ชม.ปฏิทิน)","ผลประเมิน"])
-    detail=''
-    for fact in facts:
-        detail+=table([fact],["Drawing","ลำดับ Process","Process","เครื่อง","สถานะ","จบอ้างอิง","จบจริง/คาดจบ","ช้าจบ Process (ชม.ทำงาน)","ความเชื่อมโยง"])
-        detail+=table([fact],["เริ่มช้า (ชม.ทำงาน)","รอเริ่มหลังอ้างอิง (ชม.ทำงาน)","ผลิตเกินมาตรฐาน (ชม.ทำงาน)","พักสะสม (ชม.ทำงาน)","รอระหว่าง Step (ชม.ทำงาน)"])
-        detail+='<p><b>หลักฐาน:</b> '+esc(fact["หลักฐานที่พบ"])+ '<br><b>สาเหตุหน้างาน:</b> '+esc(fact["สาเหตุหน้างาน"])+('<br><b>ข้อมูลต้องตรวจ:</b> '+esc(fact["ข้อมูลต้องตรวจ"]) if fact["ข้อมูลต้องตรวจ"] else '')+'</p>'
+    detail=build_plan_delay_grouped_table(facts,["Drawing","ลำดับ Process","Process","เครื่อง","สถานะ","จบอ้างอิง","จบจริง/คาดจบ","ช้าจบ Process (ชม.ทำงาน)","ความเชื่อมโยง"],include_evidence=True)
     steps=report["steps"].get(plan_key,[])
-    step_html='<h2>เวลาที่บันทึกราย Step</h2>'+table(steps,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"]) if steps else ''
+    step_html='<h2>เวลาที่บันทึกราย Step</h2>'+build_plan_delay_grouped_table(steps,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"]) if steps else ''
     pause_html='<h2>ประวัติพัก / ทำงานต่อที่บันทึกไว้</h2>'+table(pause_events,["วันเวลา","Drawing","Step","เครื่อง","เหตุการณ์","เหตุผลที่บันทึก","หมายเหตุ"]) if pause_events else ''
     return '''<!doctype html><html lang="th"><meta charset="utf-8"><title>TPC สรุปความล่าช้ารายแผน</title>
-    <style>@page{size:A4 landscape;margin:10mm}body{font-family:Tahoma,'Angsana New',sans-serif;color:#111;font-size:11px}h1{font-size:20px}h2{font-size:14px}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:10px;margin-top:10px}th,td{border:1px solid #8994a2;padding:5px;vertical-align:top;overflow-wrap:anywhere}th{background:#dce5ef}thead{display:table-header-group}tr{break-inside:avoid}p{line-height:1.6}</style><body>'''+\
+    <style>@page{size:A4 landscape;margin:10mm}body{font-family:Tahoma,'Angsana New',sans-serif;color:#111;font-size:11px}h1{font-size:20px}h2{font-size:14px}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:10px;margin-top:10px}th,td{border:1px solid #8994a2;padding:5px;vertical-align:top;overflow-wrap:anywhere}th{background:#dce5ef}thead{display:table-header-group}tr{break-inside:avoid}p{line-height:1.6}.tpc-delay-drawing-cell{vertical-align:middle;background:#eaf0f7;font-weight:bold}.tpc-delay-drawing-group{break-inside:avoid;page-break-inside:avoid}.tpc-delay-evidence-row td{font-size:10px;line-height:1.6;background:#f7f9fb}</style><body>'''+\
         '<h1>สรุปความล่าช้ารายแผน '+esc(summary["แผนงาน"])+'</h1><p>เวลาประเมิน: '+esc(format_thai_datetime(report["as_of"]))+'</p>'+overview+\
         '<p>'+esc(summary["สรุปรายแผน"])+'</p><p>ชั่วโมงแผนเทียบเวลาจบแผน ไม่ใช่ผลบวกชั่วโมงช้าแต่ละ Process ซึ่งอาจซ้อนกัน • จุดที่ต้องติดตามเป็นหลักฐานจากเวลา/เส้นทาง ไม่ยืนยันสาเหตุหน้างานที่ไม่ได้บันทึก • เวลาทำงานหักนอกกะ/วันหยุดตามปฏิทินปัจจุบัน • วันจบผลิตไม่รวมเวลาตรวจ QC และไม่ยืนยันงานจ้างภายนอก</p>'+detail+step_html+pause_html+'</body></html>'
 
@@ -5369,11 +5435,11 @@ def render_plan_delay_module(source,prefix,compact=False,precomputed_chain=None)
         columns=["Drawing","ลำดับ Process","Process","เครื่อง","สถานะ","เริ่มอ้างอิง","จบอ้างอิง","เริ่มจริง","จบจริง/คาดจบ",
                  "ช้าจบ Process (ชม.ทำงาน)","เริ่มช้า (ชม.ทำงาน)","รอเริ่มหลังอ้างอิง (ชม.ทำงาน)","ผลิตเกินมาตรฐาน (ชม.ทำงาน)",
                  "พักสะสม (ชม.ทำงาน)","รอระหว่าง Step (ชม.ทำงาน)","ความเชื่อมโยง","หลักฐานที่พบ","สาเหตุหน้างาน","ข้อมูลต้องตรวจ"]
-        st.dataframe(plan_delay_display(facts,columns),hide_index=True,use_container_width=True)
+        render_plan_delay_grouped_table(facts,columns)
         with st.expander("ดูเวลาที่บันทึกราย Step รวมขั้นตอนที่ทำเสร็จแล้ว"):
             step_rows=report["steps"].get(selected,[])
             if step_rows:
-                st.dataframe(plan_delay_display(step_rows,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"]),hide_index=True,use_container_width=True)
+                render_plan_delay_grouped_table(step_rows,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"])
                 st.caption("เวลาแผนบันทึกในระดับ Process จึงไม่แบ่งเวลาแผนเท่า ๆ กันให้ Step และไม่ใช้เวลาจริงราย Step ยืนยันว่า Step ใดผลิตเกินแผนเมื่อไม่มีแผนแยก")
             else:
                 st.info("ใบงานกลุ่มนี้ยังไม่มีเวลาแยกราย Step")
