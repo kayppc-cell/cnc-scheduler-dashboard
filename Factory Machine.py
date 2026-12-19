@@ -21476,10 +21476,11 @@ elif st.session_state.current_view == "📈 ติดตามสถานกา
                             height=chart_h,
                             plot_bgcolor="#FFFFFF",
                             paper_bgcolor="#FFFFFF",
-                            margin=dict(l=20, r=20, t=40, b=20),
+                            margin=dict(l=20, r=20, t=90, b=20),
+                            title=dict(yref="paper", y=1, yanchor="bottom", pad=dict(b=42)),
                             yaxis_title="[รหัสแผนงาน] ชื่อ Drawing (เครื่องจักรที่ผลิต)",
                             xaxis_title="เวลาในการผลิต (ชั่วโมง)",
-                            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+                            legend=dict(orientation="h", yref="paper", yanchor="bottom", y=1, xanchor="right", x=1)
                         )
                         render_touch_safe_chart("tpc_chart_6", fig_dw, use_container_width=True)
 
