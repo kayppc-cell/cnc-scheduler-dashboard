@@ -4939,6 +4939,455 @@ def render_delay_evidence_print_button(rows, plan_code):
     w.document.open();w.document.write(doc);w.document.close();w.focus();setTimeout(()=>w.print(),500);}</script>""", height=52)
 
 
+def plan_delay_frame(source):
+    """Normalize a private report copy, without normalizing or repairing stored times."""
+    frame = source.copy(deep=True) if isinstance(source, pd.DataFrame) else pd.DataFrame()
+    aliases = {"ID":"id", "แผนงาน":"plan_code", "ชื่อ Drawing.":"drawing_name", "เลือกเครื่องจักร":"machine_name",
+               "สถานะงาน":"status", "เริ่มจริง":"actual_start", "เสร็จจริง":"actual_finish", "เริ่มพักจริง":"hold_started_at",
+               "ขั้นตอน (Step)":"step_name", "กำหนดพร้อมขึ้นงาน (Baseline)":"baseline_ready_at", "เวลาจบ Baseline":"baseline_finish_at",
+               "วัน-เวลาขึ้นงาน":"ready_at", "เวลาพักสะสม (วินาที)":"paused_seconds",
+               "Setup (น.)":"setup_mins", "Basic (น.)":"basic_hrs", "โปรแกรม (น.)":"prog_hrs"}
+    for label, raw in aliases.items():
+        if label not in frame:
+            frame[label] = frame[raw] if raw in frame else None
+        elif raw in frame:
+            missing=frame[label].map(safe_str).isin(("","None","nan","null","<NA>"))
+            frame[label]=frame[label].astype(object)
+            frame.loc[missing,label]=frame.loc[missing,raw].astype(object)
+    return frame
+
+
+def plan_delay_work_details(row, now):
+    """Measured Step work and gaps; never allocate a Process budget equally across Steps."""
+    import math
+    metadata = production_schedule_metadata(row)
+    steps = metadata.get("steps")
+    start = first_valid_datetime(row.get("เริ่มจริง"))
+    finish = first_valid_datetime(row.get("เสร็จจริง"))
+    end = min(finish, now) if finish is not None else now
+    issue = ""
+    if (start is not None and start.year<2020) or (finish is not None and finish.year<2020):
+        return None,None,None,"ปีของเวลาจริงไม่ถูกต้อง ต้องตรวจข้อมูล",[]
+    if start is not None and start > now:
+        return None, None, None, "Start จริงอยู่ในอนาคต", []
+    if finish is not None and (start is None or finish < start or finish > now):
+        return None, None, None, "Start/Finish จริงไม่ครบ สลับกัน หรืออยู่ในอนาคต", []
+    if isinstance(steps, list) and steps:
+        total = pause = gap = 0.0
+        previous_end = None
+        display = []
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict):
+                issue = "โครงสร้าง Step ไม่ครบ"; continue
+            if step.get("timing_cancelled"):
+                continue
+            begin = first_valid_datetime(step.get("started_at"))
+            done = first_valid_datetime(step.get("finished_at"))
+            seconds = None
+            state = "ยังไม่เริ่ม"
+            held = first_valid_datetime(row.get("เริ่มพักจริง"))
+            pending = first_valid_datetime(step.get("pending_pause_started_at"))
+            recorded_pause = safe_float(step.get("paused_seconds"), -1) if step.get("paused_seconds") is not None else 0.0
+            if not math.isfinite(recorded_pause) or recorded_pause < 0:
+                issue = "เวลาพัก Step ไม่ถูกต้อง"
+            if begin is None and done is not None:
+                issue = "มี Finish Step แต่ไม่มี Start"
+            if begin is not None:
+                cutoff = done or end
+                if done is None:
+                    stops = [value for value in (pending, held) if value is not None]
+                    if stops:
+                        cutoff = min(stops)
+                    if any(word in safe_str(row.get("สถานะงาน")) for word in ("รอคิว", "พักงาน", "รอวัสดุ")) and not stops:
+                        issue = "ไม่มีเวลาหยุดรอ จึงแยกเวลาผลิตจริงไม่ได้"
+                if (begin > end or cutoff < begin or cutoff > end or (previous_end is not None and begin < previous_end)
+                        or (start is not None and begin < start)):
+                    issue = "ช่วงเวลา Step สลับกัน ซ้อนกัน หรือเกินช่วงใบงาน"
+                else:
+                    gross = get_work_seconds_between(begin, cutoff)
+                    if recorded_pause > gross + 0.001:
+                        issue = "เวลาพักมากกว่าช่วงทำงาน Step"
+                    else:
+                        seconds = max(0.0, gross-recorded_pause)
+                        total += seconds
+                        pause += max(0.0, recorded_pause)
+                        if done is None and cutoff < end:
+                            pause += get_work_seconds_between(cutoff, end)
+                        if previous_end is not None:
+                            gap += get_work_seconds_between(previous_end, begin)
+                state = "ทำเสร็จแล้ว" if done is not None else "เริ่มแล้ว / ยังไม่ Finish"
+                previous_end = done or cutoff
+            elif previous_end is not None:
+                gap += get_work_seconds_between(previous_end, end)
+                previous_end = None  # Count an unstarted tail's waiting interval only once.
+            display.append({"Step":safe_str(step.get("name")), "สถานะ Step":state,
+                            "เริ่มจริง":begin, "จบจริง":done,
+                            "ทำจริง (ชม.ทำงาน)":None if seconds is None else seconds/3600})
+        if start is not None and not any(first_valid_datetime(s.get("started_at")) for s in steps if isinstance(s,dict)):
+            issue = "ใบงานมี Start แต่ Step ไม่มีเวลาเริ่ม"
+        cancellation = metadata.get("remaining_steps_cancellation")
+        if isinstance(cancellation, dict):
+            for step in cancellation.get("cancelled_steps", []):
+                if isinstance(step,dict):
+                    display.append({"Step":safe_str(step.get("name")), "สถานะ Step":"ยกเลิกส่วนที่เหลือ (เก็บประวัติ)",
+                                    "เริ่มจริง":None,"จบจริง":None,"ทำจริง (ชม.ทำงาน)":None})
+        return (None, None, None, issue, display) if issue else (total, pause, gap, "", display)
+    if start is None:
+        return 0.0, 0.0, 0.0, "", []
+    held = first_valid_datetime(row.get("เริ่มพักจริง"))
+    if finish is None and any(word in safe_str(row.get("สถานะงาน")) for word in ("พักงาน","รอวัสดุ","รอคิว")) and held is None:
+        return None,None,None,"ข้อมูลเก่าไม่มีเวลาหยุดรอที่ยืนยันได้",[]
+    cutoff = held if held is not None and finish is None else end
+    pause = safe_float(row.get("เวลาพักสะสม (วินาที)", row.get("paused_seconds")), 0.0)
+    gross = get_work_seconds_between(start, cutoff)
+    if cutoff < start or cutoff > end or not math.isfinite(pause) or pause<0 or pause>gross+0.001:
+        return None,None,None,"เวลาพักใบงานไม่สัมพันธ์กับ Start/Finish",[]
+    return max(0.0,gross-pause),pause+get_work_seconds_between(cutoff,end),0.0,"",[]
+
+
+def build_plan_delay_report(source, masters, forecast, now):
+    """Read-only findings. Delay per plan is an end-date difference, never a sum of Process delays."""
+    from functools import lru_cache
+    import math
+    frame = plan_delay_frame(source)
+    records = frame.to_dict("records")
+    ids = [safe_int(r.get("ID"),0) for r in records]
+    if (any(i<=0 or isinstance(r.get("ID"),bool) or safe_float(r.get("ID"),0)!=i for r,i in zip(records,ids))
+            or len(set(ids))!=len(ids)):
+        raise ValueError("รหัสใบงานไม่ครบหรือซ้ำ กรุณาโหลดข้อมูลล่าสุดก่อนสรุปความล่าช้า")
+    by_id = dict(zip(ids, records))
+    predicted = {safe_int(r.get("ID"),0):r for r in plan_delay_frame(forecast).to_dict("records")
+                 if safe_int(r.get("ID"),0) in by_id} if isinstance(forecast,pd.DataFrame) else {}
+    deadlines = {}
+    if isinstance(masters,pd.DataFrame):
+        for master in masters.to_dict("records"):
+            key = normalize_filter_key(master.get("plan_code"))
+            if key in deadlines:
+                raise ValueError("พบกรอบ Production ของแผนเดียวกันซ้ำ กรุณาตรวจข้อมูลแผน")
+            deadlines[key] = first_valid_datetime(master.get("customer_due"))
+    @lru_cache(maxsize=16384)
+    def hours(begin, end):
+        return get_work_seconds_between(begin,end)/3600 if begin is not None and end is not None and end>begin else 0.0
+    previous_machine = {}
+    groups = {}
+    for job_id, row in predicted.items():
+        groups.setdefault(safe_str(row.get("เลือกเครื่องจักร")),[]).append(row)
+    for group in groups.values():
+        group.sort(key=lambda r:(safe_float(r.get("_queue_position"), float("inf")),first_valid_datetime(r.get("_chain_start")) or datetime.max,safe_int(r.get("ID"))))
+        for prior,row in zip(group,group[1:]):
+            previous_machine[safe_int(row.get("ID"))] = safe_int(prior.get("ID"))
+    facts = []
+    steps_by_plan = {}
+    for row in records:
+        job_id = safe_int(row["ID"])
+        plan = safe_str(row.get("แผนงาน"))
+        if not plan:
+            plan = "ไม่ระบุแผน"
+        key = normalize_filter_key(plan)
+        status = safe_str(row.get("สถานะงาน"))
+        if "ยกเลิก" in status:
+            continue
+        outsourced = "จ้างภายนอก" in status
+        complete = "เสร็จสิ้น" in status
+        active = any(word in status for word in ("รอคิว","กำลังผลิต","พักงาน","รอวัสดุ"))
+        start, finish = first_valid_datetime(row.get("เริ่มจริง")),first_valid_datetime(row.get("เสร็จจริง"))
+        base_start, base_finish = first_valid_datetime(row.get("กำหนดพร้อมขึ้นงาน (Baseline)")),first_valid_datetime(row.get("เวลาจบ Baseline"))
+        estimate = predicted.get(job_id,{})
+        chain_start, chain_finish = first_valid_datetime(estimate.get("_chain_start")),first_valid_datetime(estimate.get("_chain_finish"))
+        issues, evidence = [],[]
+        if not safe_str(row.get("เลือกเครื่องจักร")):
+            issues.append("ไม่ระบุเครื่อง")
+        if (base_start is not None and base_start.year<2020) or (base_finish is not None and base_finish.year<2020):
+            issues.append("ปีของเวลาอ้างอิงไม่ถูกต้อง");base_start=base_finish=None
+        if base_start is not None and base_finish is not None and base_finish<base_start:
+            issues.append("เวลาอ้างอิงสลับกัน");base_start=base_finish=None
+        if base_finish is None:
+            issues.append("ไม่มีเวลาจบอ้างอิง จึงยังวัดช้าราย Process ไม่ได้")
+        if complete and (finish is None or start is None):
+            issues.append("สถานะเสร็จแต่ Start/Finish จริงไม่ครบ")
+        if not complete and finish is not None:
+            issues.append("สถานะยังไม่เสร็จแต่มี Finish จริง")
+        if active and (chain_start is None or chain_finish is None):
+            issues.append("คิวปัจจุบันยังคำนวณวันจบไม่ได้")
+        if not (complete or active or outsourced):
+            issues.append("สถานะงานยังประเมินไม่ได้")
+        used, pause, step_wait, timing_issue, step_rows = plan_delay_work_details(row,now)
+        if timing_issue:
+            issues.append(timing_issue)
+        budgets=[]
+        for label,raw in (("Setup (น.)","setup_mins"),("Basic (น.)","basic_hrs"),("โปรแกรม (น.)","prog_hrs")):
+            value=row.get(label)
+            if value is None or safe_str(value) in ("","nan","None","null","<NA>"):
+                value=row.get(raw)
+            budgets.append(safe_float(value,float('nan')))
+        planned = sum(budgets) if all(math.isfinite(v) and v>=0 for v in budgets) else None
+        if planned is None:
+            issues.append("ไม่มีนาทีมาตรฐาน")
+        metadata = production_schedule_metadata(row)
+        overrun = max(0.0,used/3600-planned/60) if used is not None and planned is not None else None
+        if metadata.get("remaining_steps_cancellation"):
+            overrun=None;evidence.append("ยกเลิกส่วนที่เหลือแล้ว เก็บเวลาส่วนที่ทำจริง")
+        start_late = hours(base_start,start) if base_start is not None and start is not None else None
+        waited = hours(base_start,now) if base_start is not None and start is None and active else None
+        effective_finish = (finish if complete and finish is not None and not timing_issue else
+                            max(chain_finish,now) if chain_finish is not None and active else None)
+        # A running job with an expired forecast is a lower bound, never a promise to finish now.
+        lower_bound = bool(active and chain_finish is not None and chain_finish<=now)
+        late_work = hours(base_finish,effective_finish) if base_finish is not None and effective_finish is not None else None
+        late_calendar = max(0.0,(effective_finish-base_finish).total_seconds()/3600) if base_finish is not None and effective_finish is not None else None
+        previous = flow_previous_job_id(row)
+        origin_id = None
+        relation = "ตรวจจากเวลาของ Process นี้"
+        seen = {job_id}
+        incoming = previous
+        pending = []
+        while incoming:
+            if incoming in seen:
+                issues.append("เส้นทาง Process อ้างอิงวนซ้ำ");break
+            seen.add(incoming)
+            prior = by_id.get(incoming)
+            if prior is None:
+                issues.append(f"ไม่พบ Process ก่อนหน้า ID {incoming}");break
+            if "เสร็จสิ้น" not in safe_str(prior.get("สถานะงาน")) or first_valid_datetime(prior.get("เสร็จจริง")) is None:
+                pending.append(incoming)
+            incoming = flow_previous_job_id(prior)
+        if start is None and pending:
+            origin_id = pending[-1]
+            origin = by_id[origin_id]
+            relation = "รอต่อจาก Process ก่อนหน้า"
+            evidence.append(f"ต้นทางที่ยังไม่ Finish: {safe_str(origin.get('แผนงาน'))} / {safe_str(origin.get('ชื่อ Drawing.'))} / {safe_str(origin.get('ขั้นตอน (Step)'))} / {safe_str(origin.get('เลือกเครื่องจักร'))} (ID {origin_id})")
+        elif previous in by_id and base_start is not None:
+            prior_finish = first_valid_datetime(by_id[previous].get("เสร็จจริง"))
+            if prior_finish is not None and prior_finish>base_start and (start is None or start>=prior_finish):
+                origin_id=previous;relation="รับผลต่อจาก Process ก่อนหน้าที่จบช้า"
+                evidence.append(f"Process ก่อนหน้า ID {previous} จบจริงหลังเวลาเริ่มอ้างอิงของงานนี้")
+        if start is None and job_id in previous_machine:
+            ahead = by_id.get(previous_machine[job_id],{})
+            ahead_end = first_valid_datetime(predicted.get(previous_machine[job_id],{}).get("_chain_finish"))
+            if ahead_end is not None and ahead_end>now:
+                evidence.append(f"ในคิวเครื่องมี {safe_str(ahead.get('แผนงาน'))}/{safe_str(ahead.get('ชื่อ Drawing.'))} วางก่อน (ID {previous_machine[job_id]}); เป็นแผนคิว ยังไม่ยืนยันสาเหตุหน้างาน")
+                if origin_id is None:
+                    relation="มีงานก่อนหน้าในแผนคิวเครื่อง"
+        requested=production_not_before(row)
+        if start is None and requested is not None and requested>now:
+            evidence.append("กำหนดเริ่มเอง: ยังไม่เริ่มก่อน "+format_thai_datetime(requested))
+        if start_late is not None and start_late>0:
+            evidence.append(f"เริ่มจริงช้ากว่าอ้างอิง {start_late:,.2f} ชม.ทำงาน")
+        if overrun is not None and overrun>0:
+            evidence.append(f"ผลิตสุทธิเกินนาทีมาตรฐาน {overrun:,.2f} ชม.ทำงาน (ระดับ Process)")
+        if pause is not None and pause>0:
+            evidence.append(f"เวลาพักที่บันทึก {pause/3600:,.2f} ชม.ทำงาน; ตรวจเหตุผลในประวัติพัก")
+        if step_wait is not None and step_wait>0:
+            evidence.append(f"รอระหว่าง Step {step_wait/3600:,.2f} ชม.ทำงาน")
+        if any(word in status for word in ("พักงาน","รอวัสดุ")):
+            evidence.append("ปัจจุบันพัก/รอ ตามสถานะที่บันทึก")
+        if outsourced:
+            evidence.append("ส่งจ้างภายนอก ไม่ใช้คิวผลิตภายในยืนยันวันจบ")
+        for step in step_rows:
+            steps_by_plan.setdefault(key,[]).append({"Drawing":safe_str(row.get("ชื่อ Drawing.")),"Process":safe_str(row.get("ขั้นตอน (Step)")),
+                "เครื่อง":safe_str(row.get("เลือกเครื่องจักร")),"รหัสใบงาน":job_id,**step})
+        due = deadlines.get(key)
+        local_signal = bool((start_late or 0)>0 or (overrun or 0)>0 or (pause or 0)>0 or (step_wait or 0)>0 or (late_calendar or 0)>0)
+        facts.append({"แผนงาน":plan,"Drawing":safe_str(row.get("ชื่อ Drawing.")),"Process":safe_str(row.get("ขั้นตอน (Step)")),
+                      "ลำดับ Process":safe_int(metadata.get("flow_sequence"),0) or None,
+                      "เครื่อง":safe_str(row.get("เลือกเครื่องจักร")),"สถานะ":status,"รหัสใบงาน":job_id,
+                      "เริ่มอ้างอิง":base_start,"จบอ้างอิง":base_finish,"เริ่มจริง":start,"จบจริง":finish,
+                      "คาดเริ่มตามคิว":chain_start,"จบจริง/คาดจบ":effective_finish,
+                      "ช้าจบ Process (ชม.ทำงาน)":late_work,"ช้าจบ Process (ชม.ปฏิทิน)":late_calendar,
+                      "เริ่มช้า (ชม.ทำงาน)":start_late,"รอเริ่มหลังอ้างอิง (ชม.ทำงาน)":waited,
+                      "ผลิตเกินมาตรฐาน (ชม.ทำงาน)":overrun,"พักสะสม (ชม.ทำงาน)":None if pause is None else pause/3600,
+                      "รอระหว่าง Step (ชม.ทำงาน)":None if step_wait is None else step_wait/3600,
+                      "นาทีมาตรฐาน Process":planned,"ทำจริง (ชม.ทำงาน)":None if used is None else used/3600,
+                      "ความเชื่อมโยง":relation,"ต้นทางที่ต้องติดตาม":origin_id,
+                      "หลักฐานที่พบ":" | ".join(evidence) or "ยังไม่มีหลักฐานระบุจุดช้าในข้อมูลชุดนี้",
+                      "สาเหตุหน้างาน":"ยังไม่ทราบสาเหตุหน้างานจากข้อมูลเวลา — ตรวจเหตุผลที่บันทึกในประวัติพัก",
+                      "ข้อมูลต้องตรวจ":" | ".join(dict.fromkeys(issues)),
+                      "_plan_key":key,"_complete":complete and finish is not None and not timing_issue,
+                      "_active":active,"_external":outsourced,"_signal":local_signal,
+                      "_lower_bound":lower_bound,"_due":due})
+    by_plan = {}
+    for fact in facts:
+        by_plan.setdefault(fact["_plan_key"],[]).append(fact)
+    summary = []
+    facts_by_id={r["รหัสใบงาน"]:r for r in facts}
+    for key,items in by_plan.items():
+        due=deadlines.get(key)
+        internal=[r for r in items if not r["_external"]]
+        dates=[r["จบจริง/คาดจบ"] for r in internal if r["จบจริง/คาดจบ"] is not None]
+        end=max(dates) if dates else None
+        incomplete=not internal or any(r["จบจริง/คาดจบ"] is None for r in internal) or any(r["_external"] for r in items)
+        unknown=sum(bool(r["ข้อมูลต้องตรวจ"]) for r in items)
+        provisional=incomplete or unknown>0 or any(r["_lower_bound"] for r in items)
+        calendar=max(0.0,(end-due).total_seconds()/3600) if end is not None and due is not None else None
+        working=hours(due,end) if end is not None and due is not None else None
+        has_open=any(not r["_complete"] for r in items)
+        signal=any(r["_signal"] for r in items)
+        if calendar is not None and calendar>0:
+            state="เกินกำหนด Production" if not has_open else "คาดเกินกำหนด Production"
+        elif due is None:
+            state="ยังไม่กำหนดกรอบ Production"
+        elif provisional:
+            state="ข้อมูลต้องตรวจสอบ"
+        elif signal:
+            state="มีขั้นตอนช้า แต่ยังไม่เกิน Production"
+        else:
+            state="อยู่ในกรอบ Production"
+        # Follow the route's blocking origin, then the latest-finishing Process.
+        critical=max(internal,key=lambda r:r["จบจริง/คาดจบ"] or datetime.min) if internal else items[0]
+        point=critical
+        traced=set()
+        while point["ต้นทางที่ต้องติดตาม"] in facts_by_id and point["รหัสใบงาน"] not in traced:
+            traced.add(point["รหัสใบงาน"])
+            point=facts_by_id[point["ต้นทางที่ต้องติดตาม"]]
+        candidates=sorted([r for r in items if r["_signal"]],key=lambda r:(r["ความเชื่อมโยง"].startswith("รอต่อ"),
+                           -(r["ผลิตเกินมาตรฐาน (ชม.ทำงาน)"] or 0),-(r["ช้าจบ Process (ชม.ปฏิทิน)"] or 0)))
+        if candidates and not critical["ต้นทางที่ต้องติดตาม"] and not ((calendar or 0)>0):
+            point=candidates[0]
+        point_text=f"{point['Drawing']} | {point['Process']} | {point['เครื่อง']}"
+        narrative=(f"{state} • จุดที่ต้องติดตาม: {point_text} • {point['หลักฐานที่พบ']}")
+        summary.append({"แผนงาน":items[0]["แผนงาน"],"สถานะแผน":state,"กำหนดจบ Production":due,
+                        "จบจริง/คาดจบแผน":end,"เกินกำหนด (ชม.ทำงาน)":working,"เกินกำหนด (ชม.ปฏิทิน)":calendar,
+                        "จุดที่ต้องติดตาม":point_text,"ใบงานที่มีจุดช้า":sum(r["_signal"] for r in items),
+                        "ใบงานต้องตรวจข้อมูล":unknown,"ผลประเมิน":"อย่างน้อย / ข้อมูลยังไม่ครบ" if provisional else "ตามข้อมูลที่บันทึก",
+                        "สรุปรายแผน":narrative,"_plan_key":key,"_open":has_open,"_late":bool((calendar or 0)>0),
+                        "_risk":signal,"_incomplete":provisional or due is None})
+    summary.sort(key=lambda r:(not r["_late"],-(r["เกินกำหนด (ชม.ปฏิทิน)"] or 0),not r["_risk"],r["แผนงาน"]))
+    return {"summary":summary,"facts":facts,"steps":steps_by_plan,"as_of":now}
+
+
+def plan_delay_display(rows, columns):
+    output=[]
+    date_columns={"กำหนดจบ Production","จบจริง/คาดจบแผน","เริ่มอ้างอิง","จบอ้างอิง","เริ่มจริง","จบจริง","คาดเริ่มตามคิว","จบจริง/คาดจบ","วันเวลา"}
+    for row in rows:
+        displayed={}
+        for col in columns:
+            value=row.get(col)
+            if col in date_columns:
+                value=format_thai_datetime(value) if value is not None else "—"
+            elif isinstance(value,float):
+                value=round(value,2)
+            displayed[col]=value
+        output.append(displayed)
+    return pd.DataFrame(output,columns=columns)
+
+
+@st.cache_data(ttl=30,max_entries=32,show_spinner=False)
+def fetch_plan_delay_pause_events(plan):
+    """Read all pause/resume pages for one plan only; optional and never writes."""
+    try:
+        endpoint=st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/cnc_job_events"
+        rows=read_all_job_rows(endpoint,get_supabase_headers(),{"plan_code":"eq."+plan,"event_type":'in.("Pause Step","Resume Step")'})
+        result=[]
+        for row in rows:
+            result.append({"วันเวลา":first_valid_datetime(row.get("event_at")),"Drawing":safe_str(row.get("drawing_name")),
+                           "Step":safe_str(row.get("step_name")),"เครื่อง":safe_str(row.get("machine_name")),
+                           "เหตุการณ์":"พักงาน" if row.get("event_type")=="Pause Step" else "ทำงานต่อ",
+                           "เหตุผลที่บันทึก":safe_str(row.get("reason")),"หมายเหตุ":safe_str(row.get("note"))})
+        result.sort(key=lambda r:r["วันเวลา"] or datetime.min,reverse=True)
+        return result,""
+    except (ValueError,TypeError,KeyError,requests.RequestException):
+        return [],"ยังอ่านประวัติพักของแผนนี้ไม่ได้ รายงานเวลายังใช้ได้ แต่ยังยืนยันเหตุผลหน้างานไม่ได้"
+
+
+def build_plan_delay_print_document(report, plan_key, pause_events=()):
+    summary=next(r for r in report["summary"] if r["_plan_key"]==plan_key)
+    facts=[r for r in report["facts"] if r["_plan_key"]==plan_key]
+    esc=lambda value:html.escape("—" if value is None or pd.isna(value) else str(value))
+    def table(rows,columns):
+        display=plan_delay_display(rows,columns)
+        return '<table><thead><tr>'+''.join('<th>'+esc(c)+'</th>' for c in columns)+'</tr></thead><tbody>'+''.join(
+            '<tr>'+''.join('<td>'+esc(r[c])+'</td>' for c in columns)+'</tr>' for r in display.to_dict('records'))+'</tbody></table>'
+    overview=table([summary],["แผนงาน","สถานะแผน","กำหนดจบ Production","จบจริง/คาดจบแผน","เกินกำหนด (ชม.ทำงาน)","เกินกำหนด (ชม.ปฏิทิน)","ผลประเมิน"])
+    detail=''
+    for fact in facts:
+        detail+=table([fact],["Drawing","ลำดับ Process","Process","เครื่อง","สถานะ","จบอ้างอิง","จบจริง/คาดจบ","ช้าจบ Process (ชม.ทำงาน)","ความเชื่อมโยง"])
+        detail+=table([fact],["เริ่มช้า (ชม.ทำงาน)","รอเริ่มหลังอ้างอิง (ชม.ทำงาน)","ผลิตเกินมาตรฐาน (ชม.ทำงาน)","พักสะสม (ชม.ทำงาน)","รอระหว่าง Step (ชม.ทำงาน)"])
+        detail+='<p><b>หลักฐาน:</b> '+esc(fact["หลักฐานที่พบ"])+ '<br><b>สาเหตุหน้างาน:</b> '+esc(fact["สาเหตุหน้างาน"])+('<br><b>ข้อมูลต้องตรวจ:</b> '+esc(fact["ข้อมูลต้องตรวจ"]) if fact["ข้อมูลต้องตรวจ"] else '')+'</p>'
+    steps=report["steps"].get(plan_key,[])
+    step_html='<h2>เวลาที่บันทึกราย Step</h2>'+table(steps,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"]) if steps else ''
+    pause_html='<h2>ประวัติพัก / ทำงานต่อที่บันทึกไว้</h2>'+table(pause_events,["วันเวลา","Drawing","Step","เครื่อง","เหตุการณ์","เหตุผลที่บันทึก","หมายเหตุ"]) if pause_events else ''
+    return '''<!doctype html><html lang="th"><meta charset="utf-8"><title>TPC สรุปความล่าช้ารายแผน</title>
+    <style>@page{size:A4 landscape;margin:10mm}body{font-family:Tahoma,'Angsana New',sans-serif;color:#111;font-size:11px}h1{font-size:20px}h2{font-size:14px}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:10px;margin-top:10px}th,td{border:1px solid #8994a2;padding:5px;vertical-align:top;overflow-wrap:anywhere}th{background:#dce5ef}thead{display:table-header-group}tr{break-inside:avoid}p{line-height:1.6}</style><body>'''+\
+        '<h1>สรุปความล่าช้ารายแผน '+esc(summary["แผนงาน"])+'</h1><p>เวลาประเมิน: '+esc(format_thai_datetime(report["as_of"]))+'</p>'+overview+\
+        '<p>'+esc(summary["สรุปรายแผน"])+'</p><p>ชั่วโมงแผนเทียบเวลาจบแผน ไม่ใช่ผลบวกชั่วโมงช้าแต่ละ Process ซึ่งอาจซ้อนกัน • จุดที่ต้องติดตามเป็นหลักฐานจากเวลา/เส้นทาง ไม่ยืนยันสาเหตุหน้างานที่ไม่ได้บันทึก • เวลาทำงานหักนอกกะ/วันหยุดตามปฏิทินปัจจุบัน • วันจบผลิตไม่รวมเวลาตรวจ QC และไม่ยืนยันงานจ้างภายนอก</p>'+detail+step_html+pause_html+'</body></html>'
+
+
+@st.fragment
+def render_plan_delay_module(source,prefix,compact=False,precomputed_chain=None):
+    """Independent read-only UI; widget interaction never submits a queue or timing command."""
+    with st.expander("🔎 สรุปความล่าช้ารายแผน",expanded=True):
+        if not isinstance(source,pd.DataFrame) or source.empty:
+            st.info("ยังไม่มีใบงานสำหรับสรุปความล่าช้า");return
+        try:
+            masters,ready=fetch_plan_masters()
+            now=get_bangkok_now().replace(tzinfo=None)
+            frame=plan_delay_frame(source)
+            chain=precomputed_chain if isinstance(precomputed_chain,pd.DataFrame) else calculate_production_chain(frame,as_of=now)
+            report=build_plan_delay_report(frame,masters,chain,now)
+        except (ValueError,TypeError,KeyError,requests.RequestException) as exc:
+            st.warning("ยังสร้างรายงานความล่าช้าไม่ได้: "+safe_str(exc)[:300]);return
+        if not ready:
+            st.info("ยังอ่านกรอบ Production ไม่ได้ จะแสดงหลักฐานราย Process โดยยังไม่ยืนยันว่าแผนตรงเวลาหรือเกินกำหนด")
+        active=[r for r in report["summary"] if r["_open"]]
+        st.caption("ภาพรวมแผนที่ยังมีงานค้าง • เวลาประเมิน "+format_thai_datetime(now)+" • ใช้กรอบ Production และแผนอ้างอิงล่าสุดที่บันทึก")
+        metrics=st.columns(3)
+        metrics[0].metric("แผนคาดเกิน Production",sum(r["_late"] for r in active))
+        metrics[1].metric("มีขั้นตอนช้า / ต้องติดตาม",sum(r["_risk"] for r in active))
+        metrics[2].metric("แผนที่ข้อมูลยังไม่ครบ",sum(r["_incomplete"] for r in active))
+        overview_columns=["แผนงาน","สถานะแผน","เกินกำหนด (ชม.ทำงาน)","เกินกำหนด (ชม.ปฏิทิน)","จุดที่ต้องติดตาม","ผลประเมิน"]
+        if compact:
+            top=[r for r in active if r["_late"] or r["_risk"]][:5]
+            if top:
+                st.dataframe(plan_delay_display(top,overview_columns),hide_index=True,use_container_width=True)
+            else:
+                st.info("ยังไม่พบแผนค้างที่มีหลักฐานความล่าช้าในข้อมูลรอบนี้ ตรวจแผนที่ข้อมูลยังไม่ครบเพิ่มเติมได้")
+            if st.button("ดูรายละเอียดความล่าช้ารายแผน",key=prefix+"_open"):
+                st.session_state[prefix+"_details"]=True
+            if not st.session_state.get(prefix+"_details"):
+                return
+        scope=st.selectbox("กลุ่มแผนที่ต้องการดู",["แผนที่ยังมีงานค้าง","ทุกแผน รวมประวัติผลิตเสร็จ","แผนผลิตเสร็จแล้ว"],key=prefix+"_scope")
+        subset=[r for r in report["summary"] if scope.startswith("ทุกแผน") or r["_open"]==(scope=="แผนที่ยังมีงานค้าง")]
+        state=st.selectbox("กรองผลประเมินแผน",["ทั้งหมด","เกินกำหนด Production","มีขั้นตอนช้า","ข้อมูลต้องตรวจสอบ"],key=prefix+"_state")
+        subset=[r for r in subset if state=="ทั้งหมด" or (r["_late"] if state=="เกินกำหนด Production" else r["_risk"] if state=="มีขั้นตอนช้า" else r["_incomplete"])]
+        if not subset:
+            st.info("ไม่พบแผนตามตัวกรองนี้");return
+        st.dataframe(plan_delay_display(subset,overview_columns+["กำหนดจบ Production","จบจริง/คาดจบแผน"]),hide_index=True,use_container_width=True)
+        lookup={r["_plan_key"]:r for r in subset}
+        select_key=prefix+"_plan"
+        if st.session_state.get(select_key) not in lookup:
+            st.session_state[select_key]=next(iter(lookup))
+        selected=st.selectbox("เลือกแผนเพื่อดู Drawing / Process ที่ล่าช้า",list(lookup),format_func=lambda k:lookup[k]["แผนงาน"],key=select_key)
+        summary=lookup[selected]
+        st.markdown("**"+summary["แผนงาน"]+" — "+summary["สถานะแผน"]+"**")
+        st.write(summary["สรุปรายแผน"])
+        st.caption("จุดที่ต้องติดตามอ้างอิงจากคิวและเส้นทางผลิต ไม่ใช่การยืนยันสาเหตุหน้างาน • ชั่วโมงช้าราย Process อาจซ้อนกัน จึงไม่นำมาบวกเป็นยอดช้าแผน • วันจบผลิตไม่รวมระยะเวลาตรวจ QC และงานจ้างภายนอกที่ยังไม่ยืนยัน")
+        facts=[r for r in report["facts"] if r["_plan_key"]==selected]
+        columns=["Drawing","ลำดับ Process","Process","เครื่อง","สถานะ","เริ่มอ้างอิง","จบอ้างอิง","เริ่มจริง","จบจริง/คาดจบ",
+                 "ช้าจบ Process (ชม.ทำงาน)","เริ่มช้า (ชม.ทำงาน)","รอเริ่มหลังอ้างอิง (ชม.ทำงาน)","ผลิตเกินมาตรฐาน (ชม.ทำงาน)",
+                 "พักสะสม (ชม.ทำงาน)","รอระหว่าง Step (ชม.ทำงาน)","ความเชื่อมโยง","หลักฐานที่พบ","สาเหตุหน้างาน","ข้อมูลต้องตรวจ"]
+        st.dataframe(plan_delay_display(facts,columns),hide_index=True,use_container_width=True)
+        with st.expander("ดูเวลาที่บันทึกราย Step รวมขั้นตอนที่ทำเสร็จแล้ว"):
+            step_rows=report["steps"].get(selected,[])
+            if step_rows:
+                st.dataframe(plan_delay_display(step_rows,["Drawing","Process","เครื่อง","Step","สถานะ Step","เริ่มจริง","จบจริง","ทำจริง (ชม.ทำงาน)"]),hide_index=True,use_container_width=True)
+                st.caption("เวลาแผนบันทึกในระดับ Process จึงไม่แบ่งเวลาแผนเท่า ๆ กันให้ Step และไม่ใช้เวลาจริงราย Step ยืนยันว่า Step ใดผลิตเกินแผนเมื่อไม่มีแผนแยก")
+            else:
+                st.info("ใบงานกลุ่มนี้ยังไม่มีเวลาแยกราย Step")
+        pause_events=[]
+        if st.checkbox("แสดงประวัติเหตุผลพัก / ทำงานต่อของแผนนี้",key=prefix+"_pause_"+selected):
+            pause_events,error=fetch_plan_delay_pause_events(summary["แผนงาน"])
+            if error:
+                st.info(error)
+            elif pause_events:
+                st.dataframe(plan_delay_display(pause_events,["วันเวลา","Drawing","Step","เครื่อง","เหตุการณ์","เหตุผลที่บันทึก","หมายเหตุ"]),hide_index=True,use_container_width=True)
+            else:
+                st.info("ยังไม่พบเหตุผลพักที่บันทึกสำหรับแผนนี้ จึงยังยืนยันสาเหตุหน้างานไม่ได้")
+        document=build_plan_delay_print_document(report,selected,pause_events)
+        encoded=base64.b64encode(document.encode('utf-8')).decode('ascii')
+        components.html('''<button onclick="printDelay()" style="border:0;border-radius:7px;background:#dc2626;color:white;padding:10px 18px;cursor:pointer;font-family:Tahoma,sans-serif">พิมพ์สรุปแผนนี้ / บันทึก PDF</button><script>function printDelay(){const w=window.open('','_blank');if(!w){alert('กรุณาอนุญาต Pop-up เพื่อพิมพ์รายงาน');return;}const b=Uint8Array.from(atob('''+json.dumps(encoded)+'''),c=>c.charCodeAt(0));w.document.open();w.document.write(new TextDecoder('utf-8').decode(b));w.document.close();w.focus();setTimeout(()=>w.print(),500);}</script>''',height=52)
+
+
+
 def build_project_delay_evidence(plan_jobs, all_jobs_by_id, machine_sequences, now_dt, production_due=None):
     """Read-only evidence from the existing production snapshot; never infer an unrecorded root cause."""
     from bisect import bisect_left
@@ -18496,6 +18945,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
 
             st.markdown("### 🎯 แผงสรุปภาพรวมและจุดวิกฤตการผลิต (Executive Overview)")
             render_machine_activity_dashboard(calc_df)
+            render_plan_delay_module(calc_df, "dashboard_delay", compact=True)
             
             ov_col1, ov_col2 = st.columns([1.2, 1.8])
 
@@ -20630,6 +21080,7 @@ elif st.session_state.current_view == "📈 ติดตามสถานกา
                 st.info("ยังไม่มีข้อมูลรายการสั่งผลิตสำหรับแสดงแผนงาน Production")
             else:
                 render_project_master_dashboard(df_db, is_admin=False, read_only=True, precomputed_chain=tracking_chain)
+        render_plan_delay_module(df_db, "tracking_delay", precomputed_chain=tracking_chain)
 
     render_tracking_master_fragment()
 
