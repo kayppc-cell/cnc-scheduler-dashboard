@@ -15344,9 +15344,34 @@ def excel_import_command(action, payload):
         raise ValueError("ยังยืนยันผลจากฐานข้อมูลไม่ได้ กรุณาตรวจผลก่อนทำซ้ำ") from exc
     if response.status_code != 200 or not isinstance(result, dict) or result.get("ok") is not True:
         raise ValueError(result.get("message", "นำเข้าไม่สำเร็จ") if isinstance(result, dict) else "คำตอบจากฐานข้อมูลไม่ถูกต้อง")
-    if action == "preview" and safe_int(result.get("import_version"), 0) < 3:
-        raise ValueError("กรุณารัน TPC_Excel_Material_Per_Drawing_Setup.sql ก่อน เพื่อรองรับวัสดุแยกแต่ละ Drawing")
+    if action == "preview" and safe_int(result.get("import_version"), 0) < 4:
+        raise ValueError("กรุณารัน TPC_Excel_Start_Date_Setup.sql ก่อน เพื่อรองรับวันเวลาพร้อมเริ่มผลิต")
+    if action in ("preview","commit") and first_valid_datetime(result.get("requested_start")) != first_valid_datetime(payload.get("requested_start")):
+        raise ValueError("วันเริ่มที่ฐานข้อมูลยืนยันไม่ตรงกับที่เลือก กรุณาตรวจผลและการติดตั้ง SQL ก่อนทำซ้ำ")
     return result
+
+
+def set_excel_import_ready_time(state,requested_start):
+    """Invalidate only an uncommitted preview. An uncertain write keeps its original identity/input."""
+    if requested_start is not None:
+        try:
+            parsed=datetime.strptime(requested_start,"%Y-%m-%d %H:%M:%S")
+        except (TypeError,ValueError) as exc:
+            raise ValueError("วันเวลาพร้อมเริ่มผลิตไม่ถูกต้อง") from exc
+        if parsed.year<2020:
+            raise ValueError("วันเวลาพร้อมเริ่มผลิตไม่ถูกต้อง")
+    frozen=state.get("payload",{}).get("requested_start")
+    if state.get("uncertain") and requested_start!=frozen:
+        raise ValueError("กรุณาตรวจผลนำเข้าครั้งเดิมก่อนเปลี่ยนวันเริ่ม")
+    previous=state.get("schedule_choice",frozen)
+    state["schedule_choice"]=requested_start
+    if previous==requested_start:
+        return False
+    had_preview=bool(state.get("preview"))
+    state.pop("preview",None)
+    state.pop("payload",None)
+    state["request_key"]=str(uuid.uuid4())
+    return had_preview
 
 
 def render_tpc_excel_import():
@@ -15371,17 +15396,40 @@ def render_tpc_excel_import():
             state.pop("payload", None)
             state["input_unit"] = "minutes"
             state["material_format"] = "per_drawing_v3"
-        if state.get("preview") and (safe_int(state["preview"].get("import_version"), 0) < 3
+        if state.get("preview") and (safe_int(state["preview"].get("import_version"), 0) < 4
                 or state["preview"].get("setup_minutes") != round(float(DEFAULT_SETUP_MINUTES), 6)):
             state.pop("preview", None)
         if state.get("receipt"):
             result = state["receipt"]
             st.success(f"นำเข้าแผน {result['plan_code']} สำเร็จ {result['new_count']} Drawing • ข้ามงานเก่า {result['same_count']} • ยังไม่นำเข้ารายการขัดแย้ง {result['conflict_count']}")
+            if result.get("requested_start"):
+                st.caption("วันเวลาพร้อมเริ่มผลิตที่บันทึก: " + flow_display_time(result["requested_start"]))
             st.button("✓ บันทึกไฟล์นี้แล้ว", disabled=True, key="excel_import_saved", use_container_width=True)
             st.caption("หากเพิ่ม Drawing ใหม่ลงไฟล์เดิม ให้เลือกไฟล์ที่บันทึกใหม่แล้วตรวจอีกครั้ง ระบบจะข้ามงานที่นำเข้าไปแล้ว")
             return
+        remembered=first_valid_datetime(state.get("schedule_choice",state.get("payload",{}).get("requested_start")))
+        locked=bool(state.get("uncertain"))
+        mode=st.radio("วันเริ่มวางแผนของงานใหม่ในไฟล์นี้",["ต่อท้ายคิวตามปกติ","กำหนดวัน–เวลาพร้อมเริ่มผลิต"],
+                      index=1 if remembered is not None else 0,key="excel_ready_mode_"+file_hash,disabled=locked,horizontal=True)
+        requested_start=None
+        if mode=="กำหนดวัน–เวลาพร้อมเริ่มผลิต":
+            now=get_bangkok_now().replace(tzinfo=None)
+            date_col,time_col=st.columns(2)
+            chosen_date=date_col.date_input("วันที่แผนพร้อมเริ่มผลิต",value=remembered.date() if remembered else now.date(),
+                                            min_value=date(2020,1,1),format="DD/MM/YYYY",key="excel_ready_date_"+file_hash,disabled=locked)
+            chosen_time=time_col.time_input("เวลาที่พร้อมเริ่มผลิต",value=remembered.time() if remembered else dtime(8,30),
+                                            step=60,key="excel_ready_time_"+file_hash,disabled=locked)
+            requested_start=datetime.combine(chosen_date,chosen_time).strftime("%Y-%m-%d %H:%M:%S")
+            st.caption("คิวใหม่จะวางเริ่มไม่ก่อนเวลานี้ โดยรอคิวเครื่องและ Process ก่อนหน้า ใช้กะ/วันหยุดของโรงงาน และยังไม่ Start อัตโนมัติ")
+        try:
+            changed=set_excel_import_ready_time(state,requested_start)
+        except ValueError as exc:
+            st.warning(str(exc))
+            return
+        if changed:
+            st.info("เปลี่ยนวันเวลาพร้อมเริ่มแล้ว กรุณาตรวจไฟล์ใหม่ก่อนยืนยันนำเข้า")
         if state.get("uncertain"):
-            st.warning("ยังยืนยันผลบันทึกไม่ได้ กรุณาตรวจผลก่อนกดนำเข้าซ้ำ")
+            st.warning("ยังยืนยันผลบันทึกไม่ได้ กรุณาตรวจผลก่อนกดนำเข้าซ้ำ การเปลี่ยนวันเริ่มถูกพักไว้จนตรวจผลเดิม")
             if st.button("🔎 ตรวจผลการนำเข้าครั้งล่าสุด", key="excel_import_status"):
                 try:
                     result = excel_import_command("status", {"request_key": state["request_key"]})
@@ -15396,18 +15444,27 @@ def render_tpc_excel_import():
         if st.button("🔍 ตรวจไฟล์และดูงานใหม่ก่อนบันทึก", key="excel_import_preview"):
             state.pop("preview", None)
             try:
-                parsed = parse_tpc_excel(content)
-                parsed["setup_minutes"] = float(DEFAULT_SETUP_MINUTES)
+                if state.get("uncertain") and state.get("payload"):
+                    # A retry must reuse the exact input of the possibly committed request.
+                    parsed = dict(state["payload"])
+                else:
+                    parsed = parse_tpc_excel(content)
+                    parsed["setup_minutes"] = float(DEFAULT_SETUP_MINUTES)
+                    parsed["requested_start"] = requested_start
                 result = excel_import_command("preview", parsed)
                 state["payload"], state["preview"] = parsed, result
-                state.pop("uncertain", None)
-                # Keep the same request key after a timeout: retry must refer to the same import.
+                # After a timeout, keep the schedule frozen until commit/status confirms a receipt.
+                # Re-preview is read-only and does not prove the original write has finished.
             except (ValueError, requests.RequestException) as exc:
                 st.error(str(exc))
         preview = state.get("preview")
         if not preview:
             return
         st.markdown(f"**แผน {preview['plan_code']} — งานใหม่ {preview['new_count']} / งานเก่าข้าม {preview['same_count']} / ต้องตรวจสอบ {preview['conflict_count']} Drawing**")
+        if preview.get("requested_start"):
+            st.caption("วันเวลาพร้อมเริ่มผลิตของแผนนี้: " + flow_display_time(preview["requested_start"]))
+        else:
+            st.caption("วันเริ่ม: ต่อท้ายคิวตามปกติ")
         st.caption(f"QC หลังผลิตครบ: {preview['qc_assignee']} • แผนตรวจ {preview['qc_minutes']} นาที • ลำดับงานใหม่ตามแถว Excel")
         st.caption(f"Setup ตาม TPC {preview['setup_minutes']:g} นาทีต่อ Process — แยกจากเวลารวมใน Excel ไม่บวกเพิ่ม")
         st.dataframe(pd.DataFrame([{"แถว Excel": r["excel_row"], "Drawing": r["drawing_name"], "วัสดุ": r["material"], "จำนวน": r["qty"],
