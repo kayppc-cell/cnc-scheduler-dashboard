@@ -17139,10 +17139,21 @@ def save_drawing_renames(renames):
                             "actor": safe_str(st.session_state.get("username"), "admin") or "admin"})
 
 
+def plan_number_correction_allowed():
+    """Use the existing authenticated Admin login, scoped to production routing only."""
+    if (not admin_dashboard_machine_transfer_allowed()
+            or st.session_state.get("tpc_dashboard_tool") != "routing"):
+        return False
+    configured=ADMIN_PASSWORD
+    stored=st.session_state.get("_tpc_dashboard_password_digest")
+    return bool(configured and isinstance(stored,str)
+                and hmac.compare_digest(stored,hashlib.sha256(configured.encode("utf-8")).hexdigest()))
+
+
 def plan_number_correction_command(action, data=None):
     """Only explicit tool actions use this service RPC; never fall back to partial REST edits."""
-    if not special_admin_settings_unlocked():
-        raise ValueError("ต้องปลดล็อกเมนูตั้งค่าด้วยรหัสผู้ดูแลพิเศษก่อนแก้เลขแผน")
+    if not plan_number_correction_allowed():
+        raise ValueError("ต้องเข้าสู่ระบบด้วยรหัส Admin และเปิดเส้นทางผลิตและ QC ก่อนแก้เลขแผน")
     response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/rpc/tpc_plan_number_correction",
         headers=flow_api_headers(write=True), json={"p_action":action,"p_data":data or {}}, timeout=20)
     result = response.json()
@@ -17155,7 +17166,7 @@ def plan_number_correction_command(action, data=None):
 
 
 def render_plan_number_correction():
-    if not special_admin_settings_unlocked():
+    if not plan_number_correction_allowed():
         return
     with st.expander("✏️ แก้เลขแผนเฉพาะ Drawing ที่เลือก", expanded=False):
         st.caption("เลือก Drawing ได้หลายรายการ เปลี่ยนเลขแผนของงานผลิต เส้นทาง QC และต้นทุนที่ผูก Drawing ให้ตรงกัน • เก็บเลขเดิม ผู้แก้ไข และเหตุผลในประวัติ")
@@ -18935,13 +18946,13 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
             if saved_calendar:
                 st.success(saved_calendar)
             if dashboard_tool == "settings":
-                render_plan_number_correction()
                 render_admin_machine_transfer(df_db)
                 render_work_calendar_admin(df_db)
                 with st.expander("🛠️ ติดตั้ง / อัปเดตเครื่องมือระบบ", expanded=False):
                     render_flow_installation_downloads("dashboard_settings")
                 render_purchase_legacy_archive()
             if dashboard_tool == "routing":
+                render_plan_number_correction()
                 render_flow_center(df_db, admin=True)
 
             @st.fragment
