@@ -2485,6 +2485,158 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+# TPC 294 visual layer; all production behavior and existing status styles are preserved.
+st.markdown("""<style id="tpc-modern-light-theme">
+/* TPC 294 — light industrial theme. Visual styles only; status colors stay unchanged. */
+:root {
+    --tpc-ink:#14263F;
+    --tpc-muted:#526784;
+    --tpc-blue:#2563EB;
+    --tpc-navy:#112C50;
+    --tpc-line:#D6E1EF;
+    --tpc-surface:#FFFFFF;
+}
+.stApp {
+    background:linear-gradient(180deg,#EDF3FC 0px,#F6F8FC 480px);
+    color:var(--tpc-ink);
+}
+.main-header {
+    background:linear-gradient(112deg,#0B1D37 0%,#143B68 62%,#1D4ED8 100%);
+    border:1px solid #31578A;
+    border-left:5px solid #38BDF8;
+    box-shadow:0 8px 24px rgba(19,51,91,.16);
+}
+.header-text p {color:#D2E6FF !important;}
+/* Primary actions and selected menu buttons share one distinct accent. */
+[data-testid="stButton"] button,
+[data-testid="stFormSubmitButton"] button,
+[data-testid="stDownloadButton"] button {
+    border-radius:10px;
+    font-weight:650;
+    transition:background-color .15s ease,border-color .15s ease,box-shadow .15s ease;
+}
+[data-testid="stButton"] button:not(:disabled),
+[data-testid="stFormSubmitButton"] button:not(:disabled),
+[data-testid="stDownloadButton"] button:not(:disabled) {
+    border-color:#C9D7E9;
+    background:#FFFFFF;
+    color:#213B5D;
+    box-shadow:0 2px 5px rgba(17,44,80,.045);
+}
+[data-testid="stButton"] button:not(:disabled):hover,
+[data-testid="stFormSubmitButton"] button:not(:disabled):hover,
+[data-testid="stDownloadButton"] button:not(:disabled):hover {
+    border-color:#6AA4F6;
+    background:#EDF5FF;
+    color:#174A91;
+    box-shadow:0 3px 9px rgba(37,99,235,.10);
+}
+[data-testid="stButton"] button[kind="primary"]:not(:disabled),
+[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:not(:disabled),
+[data-testid="stFormSubmitButton"] button[kind="primary"]:not(:disabled) {
+    background:linear-gradient(112deg,#1E40AF,#2563EB);
+    border-color:#1E40AF;
+    color:#FFFFFF;
+    box-shadow:0 3px 9px rgba(37,99,235,.19);
+}
+[data-testid="stButton"] button[kind="primary"]:not(:disabled):hover,
+[data-testid="stFormSubmitButton"] button[kind="primaryFormSubmit"]:not(:disabled):hover,
+[data-testid="stFormSubmitButton"] button[kind="primary"]:not(:disabled):hover {
+    background:linear-gradient(112deg,#1E3A8A,#1D4ED8);
+    color:#FFFFFF;
+}
+[data-testid="stButton"] button:focus-visible,
+[data-testid="stFormSubmitButton"] button:focus-visible,
+[data-testid="stDownloadButton"] button:focus-visible {
+    outline:3px solid #3B82F6;
+    outline-offset:2px;
+}
+/* Keep input dimensions, dropdown behavior and editor controls unchanged. */
+[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {
+    border-color:#CBD9EA;
+    border-radius:10px;
+}
+[data-testid="stWidgetLabel"] p {color:#263D5C;font-weight:600;}
+[data-testid="stRadio"] [role="radiogroup"] {
+    background:#FFFFFF;
+    border:1px solid var(--tpc-line);
+    border-radius:12px;
+    padding:6px 10px;
+    box-shadow:0 2px 5px rgba(17,44,80,.025);
+}
+[data-testid="stCaptionContainer"] {color:var(--tpc-muted);}
+[data-testid="stExpander"] {
+    border:1px solid var(--tpc-line);
+    border-radius:13px;
+    background:#FFFFFF;
+    box-shadow:0 3px 10px rgba(17,44,80,.035);
+}
+[data-testid="stExpander"] > details > summary {
+    background:#F0F5FD;
+    color:#183C68;
+    border-radius:12px;
+}
+[data-testid="stExpander"] > details[open] > summary {
+    border-bottom:1px solid #DAE5F3;
+    border-radius:12px 12px 0 0;
+}
+[data-testid="stExpander"] > details > summary:hover {background:#E7F0FD;}
+[data-testid="stForm"] {
+    border-color:var(--tpc-line);
+    background:#FFFFFF;
+    border-radius:13px;
+}
+[data-testid="stMetric"] {
+    background:#FFFFFF;
+    border:1px solid var(--tpc-line);
+    border-top:3px solid #3B82F6;
+    border-radius:13px;
+    padding:12px 16px;
+    box-shadow:0 4px 12px rgba(17,44,80,.045);
+}
+[data-testid="stMetricLabel"] {color:var(--tpc-muted);}
+[data-testid="stMetricValue"] {color:#142F53;font-variant-numeric:tabular-nums;}
+.kpi-card {border:1px solid rgba(255,255,255,.18);box-shadow:0 5px 13px rgba(17,44,80,.10);}
+.kpi-blue {background:linear-gradient(115deg,#173D77,#2563EB);}
+.kpi-purple {background:linear-gradient(115deg,#4338A5,#6D5BD0);}
+/* Native editor/canvas uses the companion light Streamlit theme for text colors. */
+div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] {
+    border:1px solid #BDCEE5;
+    border-radius:11px;
+    box-shadow:0 3px 10px rgba(17,44,80,.06);
+}
+[data-testid="stTable"] table,
+[data-testid="stMarkdownContainer"] table {border:1px solid #B8CAE1 !important;}
+[data-testid="stTable"] table th,
+[data-testid="stMarkdownContainer"] table th {
+    background:#173B69 !important;
+    border-color:#6D8AAE !important;
+}
+[data-testid="stTable"] table td,
+[data-testid="stMarkdownContainer"] table td {border-color:#C5D3E5 !important;}
+[data-testid="stTable"] table tbody tr:nth-child(even),
+[data-testid="stMarkdownContainer"] table tbody tr:nth-child(even) {background:#F1F5FB;}
+.op-job-header {
+    background:linear-gradient(120deg,#FFFFFF,#F2F7FF);
+    border-color:#D6E1EF;
+    border-left-color:#2563EB;
+    box-shadow:0 5px 15px rgba(17,44,80,.065);
+}
+.op-job-header-overdue {border-color:#DC2626 !important;}
+.step-card {box-shadow:0 3px 9px rgba(17,44,80,.035);}
+[data-testid="stTabs"] [data-baseweb="tab-list"] {border-bottom-color:#D6E1EF;}
+[data-testid="stTabs"] button[role="tab"][aria-selected="true"] {color:#1D4ED8;font-weight:700;}
+[data-testid="stAlertContainer"] {border-radius:11px;}
+@media (max-width:768px) {
+    [data-testid="stMetric"] {padding:10px 12px;}
+    [data-testid="stRadio"] [role="radiogroup"] {padding:5px 7px;}
+}
+@media (prefers-reduced-motion:reduce) {
+    [data-testid="stButton"] button,[data-testid="stFormSubmitButton"] button,
+    [data-testid="stDownloadButton"] button {transition:none;}
+}
+</style>""", unsafe_allow_html=True)
+
 # ลิงก์จอทีวีฝ่ายผลิต: ?view=tv | ลิงก์จอทีวี QC & Automation: ?view=tv-qc
 # ลิงก์ผู้ปฏิบัติงาน: ?view=operator
 # โหมดลิงก์เฉพาะหน้าจะซ่อนหัวเว็บและเมนูเลือกโหมด
