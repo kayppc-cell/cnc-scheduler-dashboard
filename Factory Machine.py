@@ -165,6 +165,16 @@ DEFAULT_SETUP_MINUTES = 10.0
 DEFAULT_BASIC_MINUTES = 0.0
 DEFAULT_PROGRAM_MINUTES = 120.0
 
+@st.dialog("ดำเนินการสำเร็จ")
+def show_shop_queue_success_dialog(message, details):
+    """One acknowledged notification after the existing command confirms success."""
+    st.success(message)
+    if details:
+        st.write(details)
+    if st.button("รับทราบ", key="shop_queue_success_ack", type="primary", use_container_width=True):
+        st.rerun()
+
+
 def render_touch_safe_chart(tpc_chart_key, figure, show_controls=True, **kwargs):
     """กราฟทุกหน้าปัดเลื่อนเว็บได้โดยไม่ลากแกนกราฟโดยไม่ตั้งใจ"""
     interactive = st.checkbox(
@@ -6497,7 +6507,8 @@ def render_plan_recovery_center(jobs, masters, summary):
         now = get_bangkok_now().replace(tzinfo=None, second=0, microsecond=0)
         with st.form("recovery_analysis_form"):
             st.markdown('<div id="tpc-recovery-analysis-anchor" tabindex="-1" style="height:0;scroll-margin-top:88px"></div>', unsafe_allow_html=True)
-            plans = st.multiselect("แผนที่ต้องการช่วย (ครั้งละไม่เกิน 10 แผน)", options, default=options[:3],
+            plans = st.multiselect("แผนที่ต้องการช่วย (ครั้งละไม่เกิน 10 แผน)", options, default=[],
+                                   key="recovery_selected_plans_v289", max_selections=10, placeholder="เลือกแผนที่ต้องการวิเคราะห์",
                                    format_func=lambda plan: plan + " | กำหนด " + (format_tpc_report_datetime(due[plan]) if due.get(plan) else "ยังไม่ระบุ"))
             count = st.selectbox("จำนวนคิวรวมทุกแผนที่จะหยิบมาทดลองอัตโนมัติ", [3, 5, 8, 12, 20, 30, 60], index=1)
             st.caption("จำนวนคิวเป็นยอดรวมของแผนที่เลือก ไม่ใช่จำนวนต่อแผน ทดลองครั้งละ 1 ทางเลือกต่อคิววนกันไปก่อน และแสดงจำนวนที่คำนวณได้จริงด้านล่าง")
@@ -6517,6 +6528,9 @@ def render_plan_recovery_center(jobs, masters, summary):
         # Bind results to a direct, uncached server snapshot read on each explicit analysis.
         signature = hashlib.sha256(("recovery_bound_v5|" + repr(settings)).encode()).hexdigest()
         if submitted:
+            if not plans:
+                st.warning("กรุณาเลือกแผนที่ต้องการช่วยก่อนวิเคราะห์")
+                return
             st.session_state.pop("recovery_apply_preview", None)
             st.session_state.pop("recovery_apply_receipt", None)
             try:
@@ -6708,6 +6722,65 @@ def render_dashboard_project_master_fragment():
     render_recovery_scroll_restore()
 
 
+def render_project_master_chart_print(chart_key):
+    """Print only this rendered Gantt SVG; no API calls or extra Plotly bundle."""
+    payload=json.dumps({"key":chart_key,"at":get_bangkok_now().strftime("%d/%m/%Y %H:%M น.")},ensure_ascii=False).replace("<","\\u003c")
+    components.html('''<button id="print-chart" style="background:#b91c1c;color:white;border:0;border-radius:7px;padding:10px 16px;cursor:pointer;font-weight:700">🖨️ พิมพ์เฉพาะกราฟนี้ / บันทึก PDF</button>
+<script>
+const report='''+payload+''';
+document.getElementById('print-chart').onclick=async function(){
+ const graph=Array.from(window.parent.document.querySelectorAll('.js-plotly-plot')).find(g=>g._fullLayout?.meta?.tpc_chart_print_key===report.key);
+ if(!graph){alert('กราฟยังโหลดไม่ครบ กรุณารอสักครู่แล้วลองพิมพ์อีกครั้ง');return;}
+ const layers=Array.from(graph.querySelectorAll('.svg-container > svg.main-svg'));
+ const size=graph._fullLayout._size, rows=graph._fullLayout.yaxis.categoryarray||[];
+ if(!layers.length||!rows.length||!size||size.h<=0){alert('ยังไม่มีกราฟพร้อมพิมพ์');return;}
+ const w=window.open('','_blank');
+ if(!w){alert('กรุณาอนุญาต Pop-up เพื่อพิมพ์หรือบันทึก PDF');return;}
+ try{
+  const NS='http://www.w3.org/2000/svg', width=Number(layers[0].getAttribute('width')), height=Number(layers[0].getAttribute('height'));
+  const header=size.t, footer=Math.max(0,height-size.t-size.h), rowHeight=size.h/rows.length;
+  const pageRows=Math.max(2,Math.min(20,Math.floor((width*0.60-header-footer)/rowHeight/2)*2));
+  const chunks=[];
+  for(let start=0;start<rows.length;){
+   let end=Math.min(rows.length,start+pageRows);
+   const plan=s=>String(s).replace(/ \\| (Production|แผนผลิต)$/,'');
+   if(end<rows.length&&plan(rows[end-1])===plan(rows[end]))end--;
+   if(end<=start)end=Math.min(rows.length,start+2);
+   chunks.push([start,end]);start=end;
+  }
+  const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const pages=chunks.map(([start,end],i)=>{
+   const sliceHeight=(end-start)*rowHeight;
+   const svg=document.createElementNS(NS,'svg');
+   svg.setAttribute('xmlns',NS);svg.setAttribute('width',width);svg.setAttribute('height',header+sliceHeight+footer);
+   svg.setAttribute('viewBox',`0 0 ${width} ${header+sliceHeight+footer}`);
+   const part=(sourceY,y,h)=>{
+    if(h<=0)return;
+    const pane=document.createElementNS(NS,'svg');
+    for(const [k,v] of Object.entries({x:0,y,width,height:h,viewBox:`0 ${sourceY} ${width} ${h}`,overflow:'hidden'}))pane.setAttribute(k,v);
+    for(const layer of layers)for(const child of layer.children)pane.appendChild(child.cloneNode(true));
+    pane.querySelectorAll('script,foreignObject,.hoverlayer').forEach(n=>n.remove());
+    // Clip references must remain local inside the exported SVG image.
+    for(const node of pane.querySelectorAll('*'))for(const attr of Array.from(node.attributes)){
+     if(attr.value.includes('url('))node.setAttribute(attr.name,attr.value.replace(/url\\([^#)]*#([^)]*)\\)/g,'url(#$1)'));
+    }
+    svg.appendChild(pane);
+   };
+   part(0,0,header);part(header+start*rowHeight,header,sliceHeight);part(header+size.h,header+sliceHeight,footer);
+   const bytes=new TextEncoder().encode(new XMLSerializer().serializeToString(svg));
+   let binary='';for(let p=0;p<bytes.length;p+=32768)binary+=String.fromCharCode(...bytes.subarray(p,p+32768));
+   return `<section class="page"><header><b>ช่วงเวลาแผนหลักเทียบแผนผลิต</b><span>${escape(report.at)} · หน้า ${i+1}/${chunks.length}</span></header><img alt="ช่วงเวลาแผนหลักเทียบแผนผลิต" src="data:image/svg+xml;base64,${btoa(binary)}"></section>`;
+  }).join('');
+  w.document.open();w.document.write(`<!doctype html><html lang="th"><head><meta charset="utf-8"><title>ช่วงเวลาแผนหลักเทียบแผนผลิต</title><style>
+  @page{size:A3 landscape;margin:9mm}body{margin:0;color:#172033;font:12px Tahoma,Arial,sans-serif}header{display:flex;justify-content:space-between;border-bottom:2px solid #1e3e62;padding:0 0 8px;margin-bottom:8px}header b{font-size:18px}header span{font-size:11px}.page{break-after:page;page-break-after:always}.page:last-child{break-after:auto;page-break-after:auto}img{display:block;width:100%;height:auto}button{margin:10px;padding:9px 16px}@media print{button{display:none}}
+  </style></head><body><button onclick="window.print()">พิมพ์ / บันทึก PDF</button>${pages}</body></html>`);w.document.close();
+  await Promise.all(Array.from(w.document.images).map(img=>new Promise((resolve,reject)=>{if(img.complete){img.naturalWidth?resolve():reject(new Error('SVG'));}else{img.onload=resolve;img.onerror=reject;}})));
+  w.focus();w.print();
+ }catch(error){w.close();alert('ยังสร้างหน้าพิมพ์ไม่สำเร็จ กรุณารอกราฟโหลดครบแล้วลองอีกครั้ง');}
+};
+</script>''',height=58)
+
+
 def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_only=False, precomputed_chain=None):
     if chart_only:
         read_only = True
@@ -6724,7 +6797,7 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
         st.caption("ความคืบหน้าเฉพาะงานผลิตภายใน ไม่รวมงานส่งจ้าง; แผนคิวปัจจุบันและแผนอ้างอิงเป็นคนละฐาน")
         if read_only:
             st.markdown("### 🗓️ แผนงาน Production")
-            st.caption("แสดงกรอบเวลา Production และแผนผลิตล่าสุดสำหรับตรวจสอบเท่านั้น — ไม่สามารถเพิ่ม แก้ไข ลบ หรือพิมพ์จากหน้านี้")
+            st.caption("แสดงกรอบเวลา Production และแผนผลิตล่าสุดสำหรับตรวจสอบเท่านั้น — ไม่สามารถเพิ่ม แก้ไข หรือลบจากหน้านี้")
         else:
             st.markdown("### 🗓️ แผนงาน Production และ Project Master Gantt")
             st.caption("กรอบเวลา Production เป็น Baseline หลัก ส่วนแท่งแผนผลิตรวมคำนวณจาก Drawing และ Step ในตารางสั่งผลิต")
@@ -7338,11 +7411,14 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
             hovermode="closest",
             font=dict(size=(10 if mobile_view else (11 if tablet_view else 12)))
         )
+        chart_print_key="tpc_project_master_chart_"+("chart_only" if chart_only else "full")
+        fig_master.update_layout(meta={"tpc_chart_print_key":chart_print_key})
         render_touch_safe_chart("tpc_chart_1", 
             fig_master,
             use_container_width=True,
             config={"displayModeBar": device_mode == "desktop", "responsive": True, "scrollZoom": False}
         )
+        render_project_master_chart_print(chart_print_key)
 
     if not chart_only and not summary_view.empty:
         st.markdown("### 📋 รายละเอียดแผนงานจากกราฟ")
@@ -17458,7 +17534,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
             elif reset_submit:
                 st.warning("กรุณาติ๊กยืนยันก่อนรีเซ็ตเครื่องจำลอง")
     if st.session_state.get("operator_training_scope") != training_active:
-        for key in ("op_machine_select", "batch_bulk_guard", "pending_shop_start_confirmation", "pending_shop_finish_confirmation", "operator_finish_feedback", "operator_cancel_start_feedback"):
+        for key in ("op_machine_select", "batch_bulk_guard", "pending_shop_start_confirmation", "pending_shop_finish_confirmation", "operator_finish_feedback", "operator_cancel_start_feedback", "_shop_queue_action_success"):
             st.session_state.pop(key, None)
         st.session_state.operator_training_scope = training_active
     from contextlib import nullcontext
@@ -17466,6 +17542,9 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
         st.markdown("### 📱 บันทึกสถานะงานหน้าเครื่อง / แผนกผลิต")
         st.caption("Start / Finish และ Batch: ยืนยันได้โดยไม่จำกัดเวลา")
 
+        queue_action_success = st.session_state.pop("_shop_queue_action_success", None)
+        if queue_action_success:
+            show_shop_queue_success_dialog(queue_action_success["message"], queue_action_success["details"])
         cancel_feedback = st.session_state.pop("operator_cancel_start_feedback", None)
         if cancel_feedback:
             st.success(cancel_feedback)
@@ -18417,6 +18496,10 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                             st.session_state.pop("batch_bulk_guard", None)
                                             st.session_state.pop("pending_shop_finish_confirmation", None)
                                             st.session_state["operator_cancel_start_feedback"] = cancel_message
+                                            st.session_state["_shop_queue_action_success"] = {
+                                                "message": "คืนคิวสำเร็จ — " + cancel_message,
+                                                "details": f"เครื่อง {selected_m} | แผน {plan_code} | Drawing {drawing_code}",
+                                            }
                                             st.session_state["operator_reset_piece_mode"] = True
                                             st.rerun()
                                         else:
@@ -18564,10 +18647,10 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                             actor=swap_actor, reason=swap_reason, note=swap_note.strip(), origin="หน้าเครื่อง"
                                         )
                                         if swapped:
-                                            st.toast(
-                                                f"สลับคิวเรียบร้อย และคำนวณเวลาใหม่ {len(changed_rows)} คิว",
-                                                icon="🔀"
-                                            )
+                                            st.session_state["_shop_queue_action_success"] = {
+                                                "message": f"สลับลำดับคิวสำเร็จ และคำนวณเวลาใหม่ {len(changed_rows)} คิว",
+                                                "details": f"เครื่อง {selected_m} | แผน {plan_code} | Drawing {drawing_code}",
+                                            }
                                             st.rerun()
                                         else:
                                             st.error(f"สลับคิวไม่สำเร็จ: {swap_error}")
@@ -18606,7 +18689,10 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                                     transfer_saved, transfer_error = move_work_order_with_timing(target_id, selected_m, transfer_machine, step_progress,
                                         actor=transfer_actor, reason="ย้ายเครื่อง", origin="หน้าเครื่อง")
                                     if transfer_saved:
-                                        st.toast(f"ย้ายไป {transfer_machine} แล้ว กรุณา Start ต่อที่เครื่องใหม่", icon="🔁")
+                                        st.session_state["_shop_queue_action_success"] = {
+                                            "message": f"ย้ายงานไป {transfer_machine} สำเร็จแล้ว กรุณา Start ต่อที่เครื่องใหม่",
+                                            "details": f"เครื่องต้นทาง {selected_m} | แผน {plan_code} | Drawing {drawing_code}",
+                                        }
                                         st.rerun()
                                     else:
                                         st.error("ย้ายเครื่องไม่สำเร็จ: " + transfer_error)
