@@ -518,7 +518,9 @@ def calendar_timer_data():
     return html.escape(json.dumps([[(day-epoch).days, mode] for day, mode in calendar_changes()]), quote=True)
 
 
-def calendar_request(method="GET", **kwargs):
+def calendar_request(method="GET", *, resource="tpc_work_calendar_changes", **kwargs):
+    if resource not in ("tpc_work_calendar_changes","tpc_work_holiday_calendar") or (resource=="tpc_work_holiday_calendar" and method.upper()!="GET"):
+        raise ValueError("เส้นทางปฏิทินไม่ถูกต้อง")
     if method.upper() != "GET" and not special_admin_settings_unlocked():
         raise ValueError("ต้องปลดล็อกตั้งค่าด้วยรหัสผู้ดูแลพิเศษก่อนบันทึกกะ")
     read_key = st.secrets["SUPABASE_KEY"]
@@ -526,7 +528,7 @@ def calendar_request(method="GET", **kwargs):
     headers = {"apikey": key, "Content-Type": "application/json", "Prefer": "return=representation"}
     if not key.startswith("sb_"):
         headers["Authorization"] = f"Bearer {key}"
-    return requests.request(method, st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/tpc_work_calendar_changes",
+    return requests.request(method, st.secrets["SUPABASE_URL"].rstrip("/") + "/rest/v1/" + resource,
                             headers=headers, timeout=5, **kwargs)
 
 
@@ -542,21 +544,61 @@ def fetch_calendar_changes():
     return rows, True
 
 
+def calendar_holidays():
+    """Exact closure dates, separate from dated shift changes; never extends a closure."""
+    return st.session_state.get("_tpc_holidays", ())
+
+
+def holiday_timer_data():
+    epoch=date(1970,1,1)
+    return html.escape(json.dumps([(day-epoch).days for day, _ in calendar_holidays()]),quote=True)
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def fetch_work_holidays():
+    # Explicit pagination avoids silently losing dates when the REST row cap is reached.
+    result=[]
+    for offset in range(0,50000,1000):
+        response=calendar_request(resource="tpc_work_holiday_calendar",params={
+            "select":"holiday_date,label,engine_ready","order":"holiday_date.asc","limit":1000,"offset":offset})
+        if response.status_code==404:
+            return None
+        response.raise_for_status()
+        batch=response.json()
+        if not isinstance(batch,list):
+            raise ValueError("ข้อมูลวันหยุดไม่ถูกต้อง")
+        if any(row.get("engine_ready") is not True for row in batch):
+            return None
+        result.extend((date.fromisoformat(row["holiday_date"]),safe_str(row.get("label"))) for row in batch)
+        if len(batch)<1000:
+            if len({day for day,_ in result})!=len(result):
+                raise ValueError("ข้อมูลวันหยุดซ้ำ")
+            return tuple(sorted(result))
+    raise ValueError("รายการวันหยุดมากเกินขอบเขต กรุณาตรวจฐานข้อมูล")
+
+
 def refresh_work_calendar():
     try:
         changes, installed = fetch_calendar_changes()
+        holidays = fetch_work_holidays()
+        if holidays is None:
+            st.error("กรุณารัน TPC_Factory_Holidays_2570.sql เพื่อให้ฐานข้อมูลและแอปใช้วันหยุดชุดเดียวกัน")
+            st.stop()
     except (requests.RequestException, ValueError, KeyError, TypeError):
-        if "_tpc_calendar" not in st.session_state:
-            st.error("อ่านปฏิทินกะโรงงานไม่ได้ กรุณารีเฟรชก่อนใช้งาน")
+        if "_tpc_calendar" not in st.session_state or "_tpc_holidays" not in st.session_state:
+            st.error("อ่านปฏิทินกะ/วันหยุดไม่ได้ กรุณาตรวจการเชื่อมต่อและติดตั้ง TPC_Factory_Holidays_2570.sql ก่อนใช้งาน")
             st.stop()
         st.warning("อ่านปฏิทินล่าสุดไม่ได้ กำลังใช้ค่าที่โหลดสำเร็จครั้งล่าสุด")
         return False
     st.session_state["_tpc_calendar"] = changes
+    st.session_state["_tpc_holidays"] = holidays
     return installed
 
 
 def get_day_working_windows(dt_date):
     # Return a fresh list; cached windows are immutable and keyed by the actual mode.
+    if any(day==dt_date for day,_ in calendar_holidays()):
+        return []
     return list(_working_windows_for_mode(dt_date, calendar_mode_for_date(dt_date)))
 
 
@@ -625,18 +667,23 @@ def add_work_time_with_shift(start_dt: datetime, duration_hours: float):
 
 def get_work_capacity_between(range_start: datetime, range_end: datetime) -> float:
     """Same shift calculation; reuse identical intervals under the same calendar."""
-    return _work_capacity_for_calendar(range_start, range_end, tuple(calendar_changes()))
+    return _work_capacity_for_calendar(range_start, range_end, tuple(calendar_changes()),
+                                       tuple(day for day,_ in calendar_holidays()))
 
 
 @lru_cache(maxsize=32768)
-def _work_capacity_for_calendar(range_start, range_end, changes):
+def _work_capacity_for_calendar(range_start, range_end, changes, holidays=()):
     # Changes are part of the key, including calendar previews. Actual timer endpoints
     # are also keys, so a running job never reuses an older elapsed-time result.
     if range_end <= range_start:
         return 0.0
     total_hours = 0.0
     cur_date = range_start.date()
+    closed=frozenset(holidays)
     while cur_date <= range_end.date():
+        if cur_date in closed:
+            cur_date += timedelta(days=1)
+            continue
         mode = next((mode for effective, mode in reversed(changes) if effective <= cur_date), "busy")
         for window_start, window_end in _working_windows_for_mode(cur_date, mode):
             overlap_start = max(window_start, range_start)
@@ -5689,7 +5736,7 @@ def render_plan_rescue_simulator(jobs, masters, summary):
             setup = st.number_input("Setup เพิ่มสำหรับการย้าย (นาที)",min_value=0.0,max_value=1440.0,value=0.0,step=5.0)
             st.caption("1.0 = ใช้เวลาแผนเดิมทุกเครื่อง เป็นค่าประมาณ ตัวคูณใช้กับ Setup + Basic + โปรแกรม และเพิ่ม Setup ย้ายตามที่กรอก ต้องตรวจ Tool โปรแกรม Fixture และผู้ปฏิบัติงานก่อนนำข้อเสนอไปใช้")
             run = st.form_submit_button("จำลองและเปรียบเทียบเครื่อง",type="primary")
-        signature = hashlib.sha256((jobs.to_json(date_format="iso",default_handler=str)+masters.to_json(date_format="iso",default_handler=str)+str(calendar_changes())+repr((plan,job_id,targets,factor,setup))).encode()).hexdigest()
+        signature = hashlib.sha256((jobs.to_json(date_format="iso",default_handler=str)+masters.to_json(date_format="iso",default_handler=str)+repr((calendar_changes(),calendar_holidays()))+repr((plan,job_id,targets,factor,setup))).encode()).hexdigest()
         if run:
             try:
                 with st.spinner("กำลังจำลองคิวทั้งระบบและตรวจผลต่อแผนอื่น"):
@@ -16594,7 +16641,7 @@ def render_process_route_editor(case, steps, prefix, *, opened=False):
         if all_removed:
             st.warning("กำลังยกเลิกทุก Process ที่เหลือ คิวเหล่านี้จะถูกลบ โดยเก็บประวัติการแก้ไข และส่ง Drawing ไปรอตรวจ QC หากทุกขั้นก่อนหน้าเสร็จจริงแล้ว")
             cancel_to_qc = st.checkbox("ยืนยันยกเลิกทุก Process ที่ยังไม่เริ่ม และส่ง Drawing นี้รอตรวจ QC", key=key+"_cancel_to_qc")
-        signature = hashlib.sha256(b"process-scope-v4"+frame.to_json(force_ascii=False).encode()+json.dumps(steps,sort_keys=True,default=str).encode()+str(calendar_changes()).encode()+str(cancel_to_qc).encode()).hexdigest()
+        signature = hashlib.sha256(b"process-scope-v4"+frame.to_json(force_ascii=False).encode()+json.dumps(steps,sort_keys=True,default=str).encode()+repr((calendar_changes(),calendar_holidays())).encode()+str(cancel_to_qc).encode()).hexdigest()
         if st.button("3. แสดงผลหลังแก้ไข / รายการที่จะลบ", type="primary", key=key+"_preview"):
             try:
                 payload, preview, deleted = prepare_process_edit(case, steps, raw_jobs, frame, get_bangkok_now().replace(tzinfo=None), cancel_remaining_to_qc=cancel_to_qc)
@@ -17209,6 +17256,14 @@ def render_work_calendar_admin(jobs):
             st.info("ยังตั้งค่ากะไม่ได้ กรุณาติดตั้งตารางปฏิทินใน Supabase หรือตรวจการเชื่อมต่อ")
             return
         existing = calendar_changes()
+        with st.expander("📅 วันหยุดพิเศษของโรงงาน", expanded=False):
+            holiday_rows=[{"วันที่":day.strftime("%d/%m/%Y"),"รายการ":label,"ชั่วโมงทำงาน":0}
+                          for day,label in calendar_holidays()]
+            if holiday_rows:
+                st.dataframe(pd.DataFrame(holiday_rows),hide_index=True,use_container_width=True)
+            else:
+                st.info("ยังไม่มีวันหยุดพิเศษที่บันทึกไว้")
+            st.caption("หยุดเฉพาะวันที่ในรายการ วันถัดไปกลับใช้กะเดิม • วันหยุดรายสัปดาห์ยังใช้กติกากะเดิม")
         today = get_bangkok_now().date()
         first_day = max(today, existing[-1][0] if existing else today) + timedelta(days=1)
         previous = existing[-1][1] if existing else "busy"
@@ -17429,7 +17484,7 @@ def dashboard_fragment_queue(calc_df):
     """Calculate the shared initial queue once, returning independent frames to each panel."""
     if dashboard_is_partial_run():
         return prepare_production_chart_queue(calc_df)
-    calendar_key = tuple(calendar_changes())
+    calendar_key = (tuple(calendar_changes()),tuple(calendar_holidays()))
     cached = _tpc_dashboard_run_data.get("queue")
     if cached is None or cached[0] != calendar_key:
         calculated, active = prepare_production_chart_queue(calc_df)
@@ -17668,7 +17723,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                 <div class="shop-live-banner shop-live-running">
                     <div style="display:flex; align-items:center; gap:10px;">
                         <span class="tv-pulse-dot"></span>
-                        <span>🟢 <b>{selected_m}: กำลังรันงานอยู่</b> (เริ่ม: {st_txt} | ⏱️ เดินสุทธิ Step ปัจจุบัน: <span class="pes-live-timer" data-start-epoch="{start_epoch}" data-paused-seconds="{banner_paused_seconds}" data-base-work-seconds="{banner_base_work_seconds}" data-render-epoch="{banner_render_epoch}" data-work-calendar="{calendar_timer_data()}" style="font-family:monospace; font-weight:900; font-size:15px; color:#065F46;">00:00:00</span>)</span>
+                        <span>🟢 <b>{selected_m}: กำลังรันงานอยู่</b> (เริ่ม: {st_txt} | ⏱️ เดินสุทธิ Step ปัจจุบัน: <span class="pes-live-timer" data-start-epoch="{start_epoch}" data-paused-seconds="{banner_paused_seconds}" data-base-work-seconds="{banner_base_work_seconds}" data-render-epoch="{banner_render_epoch}" data-work-calendar="{calendar_timer_data()}" data-work-holidays="{holiday_timer_data()}" style="font-family:monospace; font-weight:900; font-size:15px; color:#065F46;">00:00:00</span>)</span>
                     </div>
                     <div style="font-size:12.5px; opacity:0.9;">
                         📌 <b>แผนงาน:</b> {r_cur.get('แผนงาน', '-')} | 📄 <b>Drawing:</b> {r_cur.get('ชื่อ Drawing.', '-')}
@@ -18279,7 +18334,7 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
                             step_render_now = get_bangkok_now().replace(tzinfo=None)
                             step_base_work_seconds = int(get_net_actual_work_seconds(st_parsed, step_render_now, current_step_paused)) if st_parsed is not None else 0
                             step_render_epoch = to_bangkok_epoch_ms(step_render_now)
-                            st.caption(f"""**Step ปัจจุบัน {current_step_index + 1}/{len(tracked_steps)}:** <span style='color:#059669; font-weight:800; font-size:14px;'>{current_step_name} — เริ่ม: {start_txt} | ⏱️ เวลา Step: <span class='pes-live-timer' data-start-epoch='{step_start_epoch}' data-paused-seconds='{int(current_step_paused)}' data-base-work-seconds='{step_base_work_seconds}' data-render-epoch='{step_render_epoch}' data-work-calendar="{calendar_timer_data()}" style='font-family:monospace; font-size:16px; font-weight:900; color:#047857;'>00:00:00</span></span>""", unsafe_allow_html=True)
+                            st.caption(f"""**Step ปัจจุบัน {current_step_index + 1}/{len(tracked_steps)}:** <span style='color:#059669; font-weight:800; font-size:14px;'>{current_step_name} — เริ่ม: {start_txt} | ⏱️ เวลา Step: <span class='pes-live-timer' data-start-epoch='{step_start_epoch}' data-paused-seconds='{int(current_step_paused)}' data-base-work-seconds='{step_base_work_seconds}' data-render-epoch='{step_render_epoch}' data-work-calendar="{calendar_timer_data()}" data-work-holidays="{holiday_timer_data()}" style='font-family:monospace; font-size:16px; font-weight:900; color:#047857;'>00:00:00</span></span>""", unsafe_allow_html=True)
                             if is_running_overdue:
                                 st.error(f"🚨 งานนี้กำลังผลิตและเกินเวลาจบตามแผนแล้ว {overdue_minutes // 60} ชม. {overdue_minutes % 60} นาที")
                         elif is_step_hold:
@@ -18782,10 +18837,12 @@ elif st.session_state.current_view in ("👷 โหมดหน้าเคร�
             let dayStart = Math.floor((startTs + offset) / dayMs) * dayMs - offset;
             let workMs = 0;
             const calendar = JSON.parse(el.getAttribute('data-work-calendar') || '[]');
+            const holidays = new Set(JSON.parse(el.getAttribute('data-work-holidays') || '[]'));
             for (; dayStart < endTs; dayStart += dayMs) {
                 const day = new Date(dayStart + offset).getUTCDay();
                 let mode = 'busy';
                 const dayNumber = (dayStart + offset) / dayMs;
+                if (holidays.has(dayNumber)) continue;
                 for (const change of calendar) {
                     if (change[0] > dayNumber) break;
                     mode = change[1];
@@ -22688,7 +22745,7 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
                         f'data-start-epoch="{dept_timer_start_epoch}" '
                         f'data-base-work-seconds="{int(elapsed_seconds)}" '
                         f'data-paused-seconds="{paused_seconds}" '
-                        f'data-render-epoch="{dept_timer_render_epoch}" data-work-calendar="{calendar_timer_data()}">00:00:00</span>'
+                        f'data-render-epoch="{dept_timer_render_epoch}" data-work-calendar="{calendar_timer_data()}" data-work-holidays="{holiday_timer_data()}">00:00:00</span>'
                     )
                 else:
                     elapsed_display_html = html.escape(elapsed_text)
@@ -22863,10 +22920,12 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
             let dayStart = Math.floor((startTs + offset) / dayMs) * dayMs - offset;
             let workMs = 0;
             const calendar = JSON.parse(el.getAttribute('data-work-calendar') || '[]');
+            const holidays = new Set(JSON.parse(el.getAttribute('data-work-holidays') || '[]'));
             for (; dayStart < endTs; dayStart += dayMs) {
                 const day = new Date(dayStart + offset).getUTCDay();
                 let mode = 'busy';
                 const dayNumber = (dayStart + offset) / dayMs;
+                if (holidays.has(dayNumber)) continue;
                 for (const change of calendar) {
                     if (change[0] > dayNumber) break;
                     mode = change[1];
@@ -23021,7 +23080,7 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
                     tv_render_now = get_bangkok_now().replace(tzinfo=None)
                     tv_base_work_seconds = int(get_net_actual_work_seconds(r_start_parsed, tv_render_now, r_paused_seconds))
                     tv_render_epoch = to_bangkok_epoch_ms(tv_render_now)
-                    timer_display_html = f'<span class="pes-live-timer" data-start-epoch="{start_epoch}" data-paused-seconds="{r_paused_seconds}" data-base-work-seconds="{tv_base_work_seconds}" data-render-epoch="{tv_render_epoch}" data-work-calendar="{calendar_timer_data()}" style="font-family:monospace; font-size:14.5px; font-weight:900; color:#FDE047;">00:00:00</span>'
+                    timer_display_html = f'<span class="pes-live-timer" data-start-epoch="{start_epoch}" data-paused-seconds="{r_paused_seconds}" data-base-work-seconds="{tv_base_work_seconds}" data-render-epoch="{tv_render_epoch}" data-work-calendar="{calendar_timer_data()}" data-work-holidays="{holiday_timer_data()}" style="font-family:monospace; font-size:14.5px; font-weight:900; color:#FDE047;">00:00:00</span>'
                     actual_start_report = r_start_parsed.strftime("%d/%m/%Y %H:%M")
                 else:
                     # ห้ามใช้เวลาแผนแทนเวลาเริ่มจริง เพราะจะทำให้ตัวจับเวลาเริ่มเองเมื่อถึงเวลาแผน
@@ -23331,10 +23390,12 @@ elif st.session_state.current_view == "📺 จอทีวีแสดงงา
             let dayStart = Math.floor((startTs + offset) / dayMs) * dayMs - offset;
             let workMs = 0;
             const calendar = JSON.parse(el.getAttribute('data-work-calendar') || '[]');
+            const holidays = new Set(JSON.parse(el.getAttribute('data-work-holidays') || '[]'));
             for (; dayStart < endTs; dayStart += dayMs) {
                 const day = new Date(dayStart + offset).getUTCDay();
                 let mode = 'busy';
                 const dayNumber = (dayStart + offset) / dayMs;
+                if (holidays.has(dayNumber)) continue;
                 for (const change of calendar) {
                     if (change[0] > dayNumber) break;
                     mode = change[1];
