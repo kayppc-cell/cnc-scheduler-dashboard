@@ -6821,8 +6821,26 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
         if delete_feedback.get("failed"):
             st.error(f"ลบไม่สำเร็จ: {', '.join(delete_feedback['failed'])} กรุณาตรวจสิทธิ์ DELETE ของตาราง cnc_plan_master")
 
-    plan_codes = sorted({safe_str(v) for v in calc_df.get("แผนงาน", pd.Series(dtype=str)) if safe_str(v)})
+    # ซ่อน Project Master เมื่อทุกงานของแผนนั้นเสร็จสิ้นแล้ว
+    # เก็บข้อมูลจริงและประวัติไว้ตามเดิม เพียงไม่แสดงในกราฟแผนงานที่กำลังใช้งาน
+    completed_plan_keys = set()
+    if "แผนงาน" in calc_df.columns and "สถานะงาน" in calc_df.columns:
+        for plan_value, plan_jobs in calc_df.groupby(calc_df["แผนงาน"].map(normalize_filter_key), dropna=False):
+            if not plan_value or plan_jobs.empty:
+                continue
+            # งานจ้างภายนอกถูกตัดออกจากระบบผลิตภายใน จึงไม่ขวางการปิดแผน
+            finished_flags = plan_jobs["สถานะงาน"].astype(str).str.contains("เสร็จสิ้น|จ้างภายนอก", regex=True, na=False)
+            if bool(finished_flags.all()):
+                completed_plan_keys.add(plan_value)
+
+    plan_codes = sorted({safe_str(v) for v in calc_df.get("แผนงาน", pd.Series(dtype=str))
+                         if safe_str(v) and normalize_filter_key(v) not in completed_plan_keys})
     def render_production_time_form(master_df):
+        if is_admin and not read_only:
+            if st.session_state.get("master_plan_code") not in plan_codes:
+                st.session_state.pop("master_plan_code", None)
+            if not plan_codes:
+                st.info("ไม่มีแผนที่ยังเปิดให้กำหนดกรอบเวลา Production")
         if is_admin and not read_only and plan_codes:
             with st.expander("➕ กำหนดหรือแก้ไขกรอบเวลา Production", expanded=master_df.empty):
                 selected_plan = st.selectbox("แผนงาน", plan_codes, key="master_plan_code")
@@ -6891,18 +6909,6 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
         if is_admin and not read_only:
             render_plan_recovery_center(calc_df, production_form_masters, pd.DataFrame(columns=["แผนงาน"]))
         return
-
-    # ซ่อน Project Master เมื่อทุกงานของแผนนั้นเสร็จสิ้นแล้ว
-    # เก็บข้อมูลจริงและประวัติไว้ตามเดิม เพียงไม่แสดงในกราฟแผนงานที่กำลังใช้งาน
-    completed_plan_keys = set()
-    if "แผนงาน" in calc_df.columns and "สถานะงาน" in calc_df.columns:
-        for plan_value, plan_jobs in calc_df.groupby(calc_df["แผนงาน"].map(normalize_filter_key), dropna=False):
-            if not plan_value or plan_jobs.empty:
-                continue
-            # งานจ้างภายนอกถูกตัดออกจากระบบผลิตภายใน จึงไม่ขวางการปิดแผน
-            finished_flags = plan_jobs["สถานะงาน"].astype(str).str.contains("เสร็จสิ้น|จ้างภายนอก", regex=True, na=False)
-            if bool(finished_flags.all()):
-                completed_plan_keys.add(plan_value)
 
     if completed_plan_keys:
         master_df = master_df[
