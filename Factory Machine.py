@@ -2637,6 +2637,104 @@ div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] {
 }
 </style>""", unsafe_allow_html=True)
 
+# TPC295: explicit text/background pairs, independent of OS color preference.
+st.markdown("""<style id="tpc-light-dark-readability">
+/* TPC295: pair backgrounds/text explicitly for native controls in OS/browser dark mode. */
+.stApp {color-scheme:light;}
+[data-testid="stRadio"] label,
+[data-testid="stRadio"] label p,
+[data-testid="stRadio"] label span,
+[data-testid="stRadio"] [data-testid="stMarkdownContainer"],
+[data-testid="stCheckbox"] label,
+[data-testid="stCheckbox"] label p,
+[data-testid="stToggle"] label p,
+[data-testid="stWidgetLabel"],
+[data-testid="stWidgetLabel"] p {
+    color:#14263F !important;
+    -webkit-text-fill-color:#14263F !important;
+}
+[data-testid="stExpander"] > details > summary,
+[data-testid="stExpander"] > details > summary p,
+[data-testid="stExpander"] > details > summary span {
+    color:#183C68 !important;
+    -webkit-text-fill-color:#183C68 !important;
+}
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {
+    color:#526784 !important;
+    -webkit-text-fill-color:#526784 !important;
+}
+[data-baseweb="input"], [data-baseweb="textarea"],
+[data-baseweb="input"] > div, [data-baseweb="select"] > div,
+[data-baseweb="select"] input,
+[data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea,
+[data-testid="stNumberInput"] input, [data-testid="stDateInput"] input,
+[data-testid="stTimeInput"] input, input.gdg-input {
+    background-color:#FFFFFF !important;
+    color:#14263F !important;
+    -webkit-text-fill-color:#14263F !important;
+    caret-color:#1D4ED8;
+}
+[data-baseweb="input"] input::placeholder,
+[data-baseweb="textarea"] textarea::placeholder {
+    color:#526784 !important;
+    -webkit-text-fill-color:#526784 !important;
+    opacity:1;
+}
+[data-baseweb="select"] div, [data-baseweb="select"] span,
+[data-baseweb="select"] p {color:inherit !important;-webkit-text-fill-color:inherit !important;}
+[data-baseweb="select"] [data-baseweb="tag"] {
+    background-color:#DBEAFE !important;
+    color:#1E3A8A !important;
+    -webkit-text-fill-color:#1E3A8A !important;
+}
+[data-baseweb="input"] button, [data-baseweb="input"] svg,
+[data-baseweb="select"] svg {color:#526784 !important;fill:currentColor;}
+[data-testid="stNumberInput"] button {
+    color:#263D5C !important;
+    background-color:#EDF3FC !important;
+}
+[data-baseweb="popover"] [role="listbox"],
+[data-baseweb="popover"] [role="option"],
+[data-testid="stSelectboxVirtualDropdown"] {
+    background-color:#FFFFFF !important;
+    color:#14263F !important;
+    -webkit-text-fill-color:#14263F !important;
+}
+[data-baseweb="popover"] [role="option"] span,
+[data-baseweb="popover"] [role="option"] p,
+[data-testid="stSelectboxVirtualDropdown"] li,
+[data-testid="stSelectboxVirtualDropdown"] span,
+[data-testid="stSelectboxVirtualDropdown"] p {
+    color:#14263F !important;
+    -webkit-text-fill-color:#14263F !important;
+}
+[data-baseweb="popover"] [role="option"]:hover,
+[data-baseweb="popover"] [role="option"][aria-selected="true"],
+[data-testid="stSelectboxVirtualDropdown"] li:hover {background-color:#E8F1FF !important;}
+[data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p {
+    color:#526784 !important;-webkit-text-fill-color:#526784 !important;
+}
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] > div {
+    color:#142F53 !important;-webkit-text-fill-color:#142F53 !important;
+}
+[data-testid="stTabs"] button[role="tab"] {color:#263D5C !important;}
+[data-testid="stTabs"] button[role="tab"][aria-selected="true"] {color:#1D4ED8 !important;}
+[data-testid="stFileUploaderDropzone"] {
+    background-color:#EDF3FC !important;
+    color:#14263F !important;
+}
+[data-testid="stFileUploaderDropzone"] p,
+[data-testid="stFileUploaderDropzone"] span,
+[data-testid="stFileUploaderFileName"] {color:#14263F !important;-webkit-text-fill-color:#14263F !important;}
+/* Semantic alerts keep paired colors; header, TV cards and status badges are untouched. */
+[data-testid="stAlertContentInfo"] {background-color:#EFF6FF !important;color:#1E40AF !important;}
+[data-testid="stAlertContentSuccess"] {background-color:#ECFDF5 !important;color:#065F46 !important;}
+[data-testid="stAlertContentWarning"] {background-color:#FFFBEB !important;color:#92400E !important;}
+[data-testid="stAlertContentError"] {background-color:#FEF2F2 !important;color:#991B1B !important;}
+[data-testid^="stAlertContent"] [data-testid="stMarkdownContainer"],
+[data-testid^="stAlertContent"] [data-testid="stMarkdownContainer"] > p {color:inherit !important;-webkit-text-fill-color:inherit !important;}
+</style>""", unsafe_allow_html=True)
+
 # ลิงก์จอทีวีฝ่ายผลิต: ?view=tv | ลิงก์จอทีวี QC & Automation: ?view=tv-qc
 # ลิงก์ผู้ปฏิบัติงาน: ?view=operator
 # โหมดลิงก์เฉพาะหน้าจะซ่อนหัวเว็บและเมนูเลือกโหมด
