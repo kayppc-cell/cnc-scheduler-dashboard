@@ -14072,6 +14072,18 @@ def render_external_receiving():
         st.rerun()
 
 
+def external_batch_job_label(row):
+    """Distinguish separate Processes on one machine without changing selected job IDs."""
+    return (
+        f"{safe_str(row.get('เลือกเครื่องจักร'), '-')} | "
+        f"แผน {safe_str(row.get('แผนงาน'), '-')} | "
+        f"Drawing {safe_str(row.get('ชื่อ Drawing.'), '-')} | "
+        f"{safe_str(row.get('ขั้นตอน (Step)'), 'ไม่ระบุ Process')} | "
+        f"คิว #{safe_int(row.get('ID'), 0)} | "
+        f"{safe_str(row.get('สถานะงาน'), '-')}"
+    )
+
+
 def render_outsource_management(df_all):
     """แผงตัดงานออกจากระบบผลิตภายในและเก็บสถิติจ้างภายนอกสำหรับ Admin"""
     if not external_batch_access_allowed():
@@ -14147,12 +14159,9 @@ def render_outsource_management(df_all):
                     if len(outsource_options)>500:
                         st.caption('เลือกได้ไม่เกิน 500 คิว/Step และ 200 Drawing ต่อชุด กรุณากรองแผนหรือเครื่องให้แคบลงก่อนเลือกทั้งหมด')
                     selected_ids = st.multiselect('เลือกคิว/Step ที่ต้องการส่งจ้าง (เลือกได้หลายรายการ)',outsource_options,
-                        format_func=lambda job_id: (
-                            f"{safe_str(outsource_rows[job_id].get('เลือกเครื่องจักร'), '-')} | "
-                            f"แผน {safe_str(outsource_rows[job_id].get('แผนงาน'), '-')} | "
-                            f"Drawing {safe_str(outsource_rows[job_id].get('ชื่อ Drawing.'), '-')} | "
-                            f"{safe_str(outsource_rows[job_id].get('สถานะงาน'), '-')}"),
+                        format_func=lambda job_id: external_batch_job_label(outsource_rows[job_id]),
                         placeholder='เลือกได้หลายรายการหลังกรองข้อมูล',max_selections=500,key=selection_key)
+                    st.caption('Drawing เดียวกันอาจมีหลาย Process และกลับมาเครื่องเดิมได้ ดูชื่อ Process และเลขคิวเพื่อแยกรายการ • พรีวิวส่งจ้างยังรวมแต่ละ Drawing เพียงครั้งเดียว')
                     if not selected_ids:
                         st.session_state.pop('_external_batch_preview',None)
                         st.info('กรุณาเลือกคิว/Step ที่ต้องการส่งจ้างจากรายการด้านบน')
