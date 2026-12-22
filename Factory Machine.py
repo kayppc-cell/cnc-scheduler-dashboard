@@ -9342,7 +9342,7 @@ def render_purchase_document_cost_grid(version):
         state.update(seed=edited_rows, free_text=free_text, picker_override=False, epoch=state['epoch']+1)
         key = f"purchase_doc_cost_grid_v263_{version}_{state['epoch']}"
     known = [purchase_cost_type_label(k) for k in PURCHASE_DOCUMENT_TYPES]
-    custom = sorted({r['ประเภทต้นทุน'] for r in edited_rows
+    custom = sorted({r['ประเภทต้นทุน'] for r in state['seed'] + edited_rows
         if isinstance(r.get('ประเภทต้นทุน'),str) and r['ประเภทต้นทุน'].strip() and r['ประเภทต้นทุน'] not in known})
     if state['free_text']:
         st.caption('พิมพ์ชื่อค่าใช้จ่ายในช่องประเภทต้นทุนเดิมได้เลย หากต้องการเลือก Material, Standard Part หรือประเภทอื่น ให้กดปุ่มด้านล่าง')
@@ -17331,6 +17331,61 @@ def build_calendar_comparison_rows(with_ot, without_ot, due_by_plan):
     return sort_calendar_preview_rows(rows)
 
 
+def production_editor_start_metadata(row, requested_start):
+    """Use the existing manual not-before contract, preserving order and actual history."""
+    if "รอคิว" not in safe_str(row.get("สถานะงาน", row.get("status"))):
+        raise ValueError("แก้กำหนดเริ่มได้เฉพาะงานรอคิว โดยไม่เปลี่ยนเวลาเริ่มจริงของงานที่กำลังผลิต")
+    requested = parse_flexible_datetime(requested_start)
+    if requested is None or pd.isna(requested):
+        raise ValueError("วันเวลาที่ต้องการเริ่มไม่ถูกต้อง กรุณาระบุวันและเวลาให้ครบ")
+    metadata = production_schedule_metadata(row).copy()
+    metadata.update(schedule_mode="manual", planned_not_before=requested.strftime("%Y-%m-%d %H:%M:%S"))
+    return metadata
+
+
+def merge_production_editor_edits(previous_rows, submitted_rows, latest_rows, editable_columns, value_changed):
+    """Apply explicit cell changes by ID, retaining fresh values in untouched columns."""
+    if not isinstance(previous_rows, pd.DataFrame):
+        return submitted_rows
+    def identity(value):
+        try:
+            return None if pd.isna(value) else int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    previous = {identity(row.get("ID")): row for _, row in previous_rows.iterrows()
+                if identity(row.get("ID")) is not None}
+    latest = {identity(row.get("ID")): row for _, row in latest_rows.iterrows()
+              if identity(row.get("ID")) is not None}
+    records = []
+    for _, row in submitted_rows.iterrows():
+        job_id = identity(row.get("ID"))
+        if job_id is None:
+            records.append(row.to_dict())
+            continue
+        if job_id not in previous or job_id not in latest:
+            raise ValueError("รายการในตารางเปลี่ยนแล้ว กรุณาโหลดตารางใหม่ก่อนบันทึก")
+        before, current = previous[job_id], latest[job_id]
+        record = current.to_dict()
+        for column in editable_columns:
+            if column not in row.index or not value_changed(column, before.get(column), row.get(column)):
+                continue
+            if column == "วัน-เวลาขึ้นงาน":
+                before_state = production_displayed_expected(before)
+                current_state = production_displayed_expected(current)
+                conflict = any(not timing_value_matches(key, current_state.get(key), value)
+                               for key, value in before_state.items())
+            else:
+                conflict = (value_changed(column, before.get(column), current.get(column))
+                            and value_changed(column, current.get(column), row.get(column)))
+            if conflict:
+                raise ValueError("ข้อมูลรายการ ID " + str(job_id) + " ถูกแก้ไขแล้ว กรุณาโหลดตารางใหม่ก่อนบันทึก")
+            record[column] = row.get(column)
+        if "ลบ" in row.index:
+            record["ลบ"] = row.get("ลบ")
+        records.append(record)
+    return pd.DataFrame(records, columns=submitted_rows.columns)
+
+
 def prepare_drawing_rename_input(previous_rows, pending_delta, latest_rows, returned_rows, editable_columns):
     """Recover name-only submissions before a changing forecast resets the native editor."""
     if (not isinstance(previous_rows, pd.DataFrame) or "ID" not in previous_rows
@@ -19669,6 +19724,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 # can reset itself when the live forecast changes on this submit rerun.
                 pending_drawing_delta = copy.deepcopy(st.session_state.get("editor_cnc_jobs_grid_main", {}))
                 previous_drawing_rows = st.session_state.get("_tpc_production_editor_displayed_rows")
+                previous_editor_scope = st.session_state.get("_tpc_production_editor_displayed_scope")
                 refresh_work_calendar()
                 df_db, calc_df = dashboard_fragment_snapshot()
                 if df_db.empty:
@@ -19774,6 +19830,17 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                         "active_jobs_drawing_select", (selected_active_machine, selected_active_plan, selected_active_material), a_sel3)
 
                     display_editor_df = display_editor_df.reset_index(drop=True)
+                    editor_scope = (active_quick_filter, selected_active_machine, selected_active_plan,
+                                    selected_active_material, selected_active_drawing)
+                    submitted_editor_changes = isinstance(pending_drawing_delta, dict) and any(
+                        pending_drawing_delta.get(key) for key in ("edited_rows", "added_rows", "deleted_rows"))
+                    editor_scope_changed = (submitted_editor_changes and previous_editor_scope is not None
+                                            and previous_editor_scope != editor_scope)
+                    if (is_admin and submitted_editor_changes and not editor_scope_changed
+                            and isinstance(previous_drawing_rows, pd.DataFrame)):
+                        # Keep the exact native-widget input used by the submitted form.
+                        # Fresh server rows remain separate for comparison and guarded writes.
+                        display_editor_df = previous_drawing_rows.copy(deep=True)
                     st.caption(f"แสดงผล {len(display_editor_df):,} จากทั้งหมด {len(active_jobs_editor_df):,} รายการ")
 
                     # เก็บลำดับ ID ของตารางที่แสดงจริงไว้ใช้จับคู่ edited_rows ในรอบ rerun ถัดไป
@@ -19805,7 +19872,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                 "วัน-เวลาขึ้นงาน": st.column_config.TextColumn(
                                     "เริ่มขึ้นงาน (ลูกโซ่)", 
                                     width=135,
-                                    help="แถวแรกตั้งต้น แถวถัดไปรับเวลาจบจากแถวบนมาต่อเนื่องอัตโนมัติ"
+                                    help="แก้ได้ในงานรอคิว: กำหนดให้เริ่มไม่ก่อนวันเวลานี้ โดยยังรอคิวและ Process ก่อนหน้า และข้ามนอกกะ/วันหยุดตามปกติ"
                                 ),
                                 "วัน-เวลาจบงาน": st.column_config.TextColumn(
                                     "จบงานตามแผน (ลูกโซ่)",
@@ -19829,6 +19896,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                             row_height=30
                         )
                             st.session_state["_tpc_production_editor_displayed_rows"] = display_editor_df.copy(deep=True)
+                            st.session_state["_tpc_production_editor_displayed_scope"] = editor_scope
                             st.caption("✍️ แก้ไขหรือเพิ่มหลายช่องให้ครบก่อน แล้วกดบันทึกครั้งเดียว ระบบจึงจะคำนวณรวมชั่วโมงและเวลาลูกโซ่ใหม่")
                             c_form_save, c_form_delete = st.columns(2)
                             with c_form_save:
@@ -19928,6 +19996,9 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                         """, height=0)
 
                     if is_admin:
+                        if editor_scope_changed and (save_table_clicked or delete_table_clicked):
+                            st.error("ตัวกรองหรือรายการในตารางเปลี่ยนแล้ว กรุณาตรวจตารางใหม่ก่อนบันทึก")
+                            return
                         active_to_delete = edited_jobs[
                             (edited_jobs["ลบ"] == True) & 
                             (edited_jobs["แผนงาน"].notna()) & 
@@ -19948,8 +20019,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                 def blank_editor_job_record():
                                     record = {column_name: None for column_name in submitted_editor_df.columns}
                                     record.update({
-                                        "ID": None, "flow_case_id": None,
-                                "Process": st.column_config.TextColumn("Process / การรับงาน", width=220, disabled=True),
+                                        "ID": None, "flow_case_id": None, "Process": None,
                                         "จำนวน": 1,
                                         "วัสดุ": "SS400",
                                         "ประเภทงาน": "🟢 งานปกติ",
@@ -20024,6 +20094,9 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                             ]
                             affected_machines = set()
                             precheck_errors = []
+                            editor_manual_start_ids = set()
+                            if "ติดตาม Step" not in save_source.columns:
+                                save_source["ติดตาม Step"] = None
 
                             def valid_job_id(value):
                                 try:
@@ -20076,6 +20149,14 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                     f"(งานผลิต {result.get('counts', {}).get('cnc_jobs', 0)} แถว) • คง ID เวลา สถานะ และคิวเดิม")
                                 st.rerun()
 
+                            try:
+                                edited_jobs = merge_production_editor_edits(
+                                    display_editor_df, edited_jobs, original_source,
+                                    editable_columns, editor_value_changed)
+                            except ValueError as exc:
+                                st.error("ยังไม่บันทึกข้อมูล: " + str(exc))
+                                return
+
                             # รวมข้อมูลที่ผู้ใช้เห็นใน editor กลับเข้าชุดเต็ม เพื่อให้คิวอื่นของเครื่องเดียวกันต่อเวลาได้ถูกต้อง
                             for _, edited_row in edited_jobs.iterrows():
                                 if not safe_str(edited_row.get("แผนงาน"), ""):
@@ -20086,11 +20167,20 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                     target_idx = id_to_index[edited_id]
                                     old_machine = safe_str(save_source.at[target_idx, "เลือกเครื่องจักร"], "")
                                     row_has_changes = False
+                                    if editor_value_changed("วัน-เวลาขึ้นงาน", original_source.at[target_idx, "วัน-เวลาขึ้นงาน"], edited_row.get("วัน-เวลาขึ้นงาน")):
+                                        try:
+                                            save_source.at[target_idx, "ติดตาม Step"] = production_editor_start_metadata(
+                                                original_source.loc[target_idx], edited_row.get("วัน-เวลาขึ้นงาน"))
+                                            editor_manual_start_ids.add(edited_id)
+                                        except ValueError as exc:
+                                            precheck_errors.append(str(exc))
                                     for col_name in editable_columns:
                                         if col_name in edited_row.index:
                                             if editor_value_changed(col_name, save_source.at[target_idx, col_name], edited_row.get(col_name)):
                                                 row_has_changes = True
-                                            save_source.at[target_idx, col_name] = edited_row.get(col_name)
+                                            # Release time is metadata, not a new queue-sort timestamp.
+                                            if col_name != "วัน-เวลาขึ้นงาน" or edited_id not in editor_manual_start_ids:
+                                                save_source.at[target_idx, col_name] = edited_row.get(col_name)
                                     if row_has_changes:
                                         if old_machine:
                                             affected_machines.add(old_machine)
@@ -20115,6 +20205,11 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                         edited_row.get("โปรแกรม (น.)"), DEFAULT_PROGRAM_MINUTES
                                     )
                                     new_row["สถานะงาน"] = "🟧 รอคิวผลิต"
+                                    try:
+                                        new_row["ติดตาม Step"] = production_editor_start_metadata(
+                                            new_row, new_row.get("วัน-เวลาขึ้นงาน"))
+                                    except ValueError as exc:
+                                        precheck_errors.append(str(exc))
                                     new_row["ลบ"] = False
                                     new_row["กำหนดพร้อมขึ้นงาน (Baseline)"] = safe_str(edited_row.get("วัน-เวลาขึ้นงาน"), "")
                                     save_source = pd.concat([save_source, pd.DataFrame([new_row])], ignore_index=True)
@@ -20207,8 +20302,10 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                     payload["baseline_finish_at"] = baseline_finish.strftime("%Y-%m-%d %H:%M:%S")
                                     if row_id is None:
                                         payload["step_progress"] = normalize_step_progress(
-                                            None, payload["step_name"], payload["status"]
+                                            row.get("ติดตาม Step"), payload["step_name"], payload["status"]
                                         )
+                                    elif row_id in editor_manual_start_ids:
+                                        payload["step_progress"] = production_schedule_metadata(row)
                                     if row_needs_database_save(row, row_id, dt_parsed):
                                         pending_saves.append((p_code, row_id, dt_parsed, payload))
 
@@ -20253,6 +20350,8 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                             "prog_hrs": safe_float(old.get("โปรแกรม (น.)"), DEFAULT_PROGRAM_MINUTES),
                                             "status": safe_str(old.get("สถานะงาน"), "🟧 รอคิวผลิต")
                                         }
+                                        if rollback_id in editor_manual_start_ids:
+                                            restore_payload["step_progress"] = production_schedule_metadata(old)
                                         if old_ready is not None and pd.notna(old_ready):
                                             restore_payload["ready_at"] = old_ready.strftime("%Y-%m-%d %H:%M:%S")
                                         if old_base_start is not None and pd.notna(old_base_start):
