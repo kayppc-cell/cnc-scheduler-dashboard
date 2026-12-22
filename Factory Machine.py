@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import copy
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date, datetime, timedelta, time as dtime
@@ -17330,6 +17331,51 @@ def build_calendar_comparison_rows(with_ot, without_ot, due_by_plan):
     return sort_calendar_preview_rows(rows)
 
 
+def prepare_drawing_rename_input(previous_rows, pending_delta, latest_rows, returned_rows, editable_columns):
+    """Recover name-only submissions before a changing forecast resets the native editor."""
+    if (not isinstance(previous_rows, pd.DataFrame) or "ID" not in previous_rows
+            or not isinstance(pending_delta, dict)):
+        return latest_rows, returned_rows
+    edits = pending_delta.get("edited_rows") or {}
+    if not isinstance(edits, dict) or not any(
+            isinstance(values, dict) and "ชื่อ Drawing." in values for values in edits.values()):
+        return latest_rows, returned_rows
+    submitted = previous_rows.copy(deep=True).reset_index(drop=True)
+    has_existing_name_edit = False
+    for raw_index, values in edits.items():
+        if not isinstance(values, dict):
+            continue
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("ตำแหน่งแถวที่แก้ไขไม่ถูกต้อง กรุณาโหลดตารางใหม่")
+        if 0 <= index < len(submitted):
+            if "ชื่อ Drawing." in values and pd.notna(submitted.at[index, "ID"]):
+                has_existing_name_edit = True
+            for column, value in values.items():
+                if column in editable_columns and column in submitted.columns:
+                    submitted.at[index, column] = value
+        elif index >= len(submitted):
+            record = {column: None for column in submitted.columns}
+            record.update({column: value for column, value in values.items()
+                           if column in editable_columns and column in submitted.columns})
+            submitted = pd.concat([submitted, pd.DataFrame([record])], ignore_index=True)
+        else:
+            raise ValueError("ตำแหน่งแถวที่แก้ไขไม่ถูกต้อง กรุณาโหลดตารางใหม่")
+    if not has_existing_name_edit:
+        return latest_rows, returned_rows
+    if pending_delta.get("deleted_rows"):
+        raise ValueError("กรุณาบันทึกการเปลี่ยนชื่อ Drawing แยกจากการลบแถว")
+    added = pending_delta.get("added_rows") or []
+    for values in added:
+        if isinstance(values, dict):
+            record = {column: None for column in submitted.columns}
+            record.update({column: value for column, value in values.items()
+                           if column in editable_columns and column in submitted.columns})
+            submitted = pd.concat([submitted, pd.DataFrame([record])], ignore_index=True)
+    return previous_rows, submitted
+
+
 def collect_drawing_renames(original_rows, edited_rows, editable_columns, value_changed):
     """Resolve names by stable job ID; do no I/O or queue calculation."""
     original = {int(row["ID"]): row for _, row in original_rows.iterrows()
@@ -19619,6 +19665,10 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 if not tpc_lazy_panel_is_open('editor', 'รายการสั่งผลิต'):
                     return
                 is_admin = st.session_state.get("user_role") == "admin"
+                # Capture the submitted delta and its displayed ID mapping before data_editor
+                # can reset itself when the live forecast changes on this submit rerun.
+                pending_drawing_delta = copy.deepcopy(st.session_state.get("editor_cnc_jobs_grid_main", {}))
+                previous_drawing_rows = st.session_state.get("_tpc_production_editor_displayed_rows")
                 refresh_work_calendar()
                 df_db, calc_df = dashboard_fragment_snapshot()
                 if df_db.empty:
@@ -19778,6 +19828,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                             use_container_width=True,
                             row_height=30
                         )
+                            st.session_state["_tpc_production_editor_displayed_rows"] = display_editor_df.copy(deep=True)
                             st.caption("✍️ แก้ไขหรือเพิ่มหลายช่องให้ครบก่อน แล้วกดบันทึกครั้งเดียว ระบบจึงจะคำนวณรวมชั่วโมงและเวลาลูกโซ่ใหม่")
                             c_form_save, c_form_delete = st.columns(2)
                             with c_form_save:
@@ -20003,8 +20054,11 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
 
                             # Identifier-only edits use an isolated atomic service before any queue calculation.
                             try:
+                                rename_original, rename_submitted = prepare_drawing_rename_input(
+                                    previous_drawing_rows, pending_drawing_delta,
+                                    original_source, edited_jobs, editable_columns)
                                 drawing_renames = collect_drawing_renames(
-                                    original_source, edited_jobs, editable_columns, editor_value_changed)
+                                    rename_original, rename_submitted, editable_columns, editor_value_changed)
                             except ValueError as exc:
                                 st.error("ยังไม่บันทึกข้อมูล: " + str(exc))
                                 return
