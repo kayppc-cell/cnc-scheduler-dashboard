@@ -16637,6 +16637,31 @@ def process_job_is_untouched(job):
     return not process_job_edit_lock_reason(job)
 
 
+TPC_PROCESS_NAME_SYNC_SQL = "-- TPC299: complete the existing Process-edit transaction with single-Step name synchronization.\n-- Installation changes no production rows and does not replace existing functions or calendar rules.\nbegin;\nset local lock_timeout='5s';\ndo $check$\nbegin\n if to_regprocedure('public.tpc_edit_pending_processes(jsonb)') is null then\n  raise exception 'Install the existing TPC_Process_Edit_Setup.sql before TPC_Process_Name_Sync_299.sql';\n end if;\nend $check$;\ncreate or replace function public.tpc_edit_pending_processes_v2(p_data jsonb)\nreturns jsonb language plpgsql security definer set search_path='' set timezone='UTC' as $$\ndeclare result jsonb; stage jsonb; old_step jsonb; old_job jsonb;\n route public.tpc_flow_steps; job public.cnc_jobs; synced integer:=0;\nbegin\n if p_data->>'process_name_sync_version' is distinct from '1' then\n  raise exception 'Process-name synchronization version required; refresh the editor';\n end if;\n -- All original role grants, snapshots, calendar checks, locks, history and rollback behavior\n -- remain in the existing function. Any subsequent exception rolls that entire call back too.\n result:=public.tpc_edit_pending_processes(p_data);\n if result->>'ok' is distinct from 'true' then raise exception 'Original Process edit was not confirmed'; end if;\n for stage in select value from jsonb_array_elements(p_data->'steps') loop\n  if stage->'sync_single_step_name' is distinct from 'true'::jsonb then continue; end if;\n  select value into old_step from jsonb_array_elements(p_data->'expected_steps')\n   where value->>'id'=stage->>'id';\n  select value into old_job from jsonb_array_elements(p_data->'expected_jobs')\n   where value->>'id'=stage->>'job_id';\n  if old_step is null or old_job is null or\n     (jsonb_typeof(old_step->'substeps')='array' and jsonb_array_length(old_step->'substeps')>1) or\n     (jsonb_typeof(old_job->'step_progress'->'steps')='array' and jsonb_array_length(old_job->'step_progress'->'steps')>1) then\n   raise exception 'Cannot replace a multi-Step description with a single Process name';\n  end if;\n  if jsonb_typeof(stage->'substeps') is distinct from 'array' or jsonb_array_length(stage->'substeps')<>1\n     or stage->'substeps'->>0 is distinct from stage->>'name' then\n   raise exception 'Single-Step name differs from Process';\n  end if;\n  select * into route from public.tpc_flow_steps where id=(stage->>'id')::uuid;\n  select * into job from public.cnc_jobs where id=route.job_id;\n  if route.case_id::text is distinct from p_data->>'case_id' or route.cycle is distinct from (p_data->>'expected_cycle')::integer\n     or route.job_id is distinct from (stage->>'job_id')::bigint or route.name is distinct from stage->>'name'\n     or public.tpc_process_edit_lock_reason(to_jsonb(job))<>''\n     or job.step_name is distinct from route.name\n     or jsonb_typeof(job.step_progress->'steps') is distinct from 'array'\n     or jsonb_array_length(job.step_progress->'steps')<>1\n     or job.step_progress->'steps'->0->>'name' is distinct from route.name then\n   raise exception 'Route, job and current Step names must agree; entire edit cancelled';\n  end if;\n  update public.tpc_flow_steps set substeps=stage->'substeps'\n   where id=route.id and substeps is distinct from stage->'substeps';\n  synced:=synced+1;\n end loop;\n return result||jsonb_build_object('process_name_sync_version',1,'synchronized_single_steps',synced);\nend $$;\nrevoke all on function public.tpc_edit_pending_processes_v2(jsonb) from public,anon,authenticated;\ngrant execute on function public.tpc_edit_pending_processes_v2(jsonb) to service_role;\nnotify pgrst,'reload schema';\ncommit;\nselect to_regprocedure('public.tpc_edit_pending_processes_v2(jsonb)') is not null as process_name_sync_299_installed;\n"
+
+
+def process_single_step_name_sync(job, route_step, new_name):
+    """Keep one untouched production Step aligned with its Process; retain genuine substeps."""
+    names = [part.strip() for part in re.split(r"\s*→\s*|[\r\n]+", safe_str(job.get("step_name"))) if part.strip()]
+    metadata = production_schedule_metadata(job)
+    raw_steps = metadata.get("steps")
+    declared = route_step.get("substeps")
+    if len(names) > 1 or (isinstance(raw_steps, list) and len(raw_steps) > 1) or (isinstance(declared, list) and len(declared) > 1):
+        return None
+    if not process_job_is_untouched(job):
+        raise ValueError("แก้ชื่อขั้นตอนที่มีเวลาผลิตจริงแล้วไม่ได้")
+    if (names and names[0] == new_name and isinstance(raw_steps, list) and len(raw_steps) == 1
+            and isinstance(raw_steps[0], dict) and raw_steps[0].get("name") == new_name):
+        return metadata.copy()
+    normalized = normalize_step_progress(metadata, new_name, job.get("status"))
+    if len(normalized["steps"]) != 1:
+        raise ValueError("กรุณาระบุชื่อ Process เดี่ยว โดยไม่ใส่ตัวคั่นขั้นตอนย่อย")
+    if isinstance(raw_steps, list) and len(raw_steps) == 1 and isinstance(raw_steps[0], dict):
+        normalized["steps"][0] = {**raw_steps[0], "name": new_name,
+                                 "step_id": raw_steps[0].get("step_id") or normalized["steps"][0]["step_id"]}
+    return {**metadata, **normalized}
+
+
 def prepare_process_edit(case, steps, raw_jobs, frame, now, cancel_remaining_to_qc=False):
     """Prepare a read-only preview using the same dependency/calendar engine as live queues."""
     import copy
@@ -16696,9 +16721,15 @@ def prepare_process_edit(case, steps, raw_jobs, frame, now, cancel_remaining_to_
             job["ready_at"] = (tail + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
         job.update(machine_name=item["machine_name"], setup_mins=item["setup_minutes"], basic_hrs=item["basic_minutes"], prog_hrs=item["program_minutes"])
         meta = production_schedule_metadata(job).copy()
-        if item["name"] != old["name"] and not old.get("substeps"):
+        synchronized = process_single_step_name_sync(job, old, item["name"])
+        if synchronized is not None:
             job["step_name"] = item["name"]
-            meta = {**meta, **normalize_step_progress(meta, item["name"], job["status"])}
+            meta = synchronized
+            item["sync_single_step_name"] = True
+            item["substeps"] = [item["name"]]
+        elif item["name"] != old["name"] and not old.get("substeps"):
+            # Existing multi-Step job descriptions stay distinct from the parent Process.
+            pass
         meta.update(flow_previous_job_id=previous, flow_sequence=item["sequence"], flow_total=len(prefix)+len(kept),
                     flow_waiting=bool(previous and not first_valid_datetime(staged_by_id.get(previous, {}).get("actual_finish"))))
         job["step_progress"] = meta
@@ -16721,6 +16752,12 @@ def prepare_process_edit(case, steps, raw_jobs, frame, now, cancel_remaining_to_
             st.session_state["_tpc_flow_jobs_snapshot"] = prior_snapshot
     patches, preview = [], []
     target_ids = {item["job_id"] for item in kept}
+    names_only = not deleted and all(
+        item["sequence"] == lookup[item["id"]]["sequence"]
+        and item["machine_name"] == by_job[item["job_id"]]["machine_name"]
+        and all(abs(float(item[field]) - float(by_job[item["job_id"]].get(raw) or 0)) < 0.0001
+                for field, raw in (("setup_minutes", "setup_mins"), ("basic_minutes", "basic_hrs"), ("program_minutes", "prog_hrs")))
+        for item in kept)
     for row in chain.to_dict("records"):
         job_id = safe_int(row["ID"])
         job = staged_by_id[job_id]
@@ -16733,6 +16770,14 @@ def prepare_process_edit(case, steps, raw_jobs, frame, now, cancel_remaining_to_
             continue
         patch = {"ready_at": start.strftime("%Y-%m-%d %H:%M:%S"), "baseline_ready_at": start.strftime("%Y-%m-%d %H:%M:%S"), "baseline_finish_at": finish.strftime("%Y-%m-%d %H:%M:%S")}
         if job_id in target_ids:
+            if names_only:
+                original_job = by_job[job_id]
+                saved_times = {key: original_job.get(key) for key in ("ready_at", "baseline_ready_at", "baseline_finish_at")}
+                base_start = first_valid_datetime(saved_times["baseline_ready_at"])
+                base_finish = first_valid_datetime(saved_times["baseline_finish_at"])
+                if not (first_valid_datetime(saved_times["ready_at"]) and base_start and base_finish and base_finish > base_start):
+                    raise ValueError("เวลาแผนเดิมไม่ครบ กรุณาตรวจข้อมูลคิวก่อนแก้ชื่อ เพื่อไม่สร้างเวลาใหม่ทับข้อมูลเดิม")
+                patch.update(saved_times)
             patch.update({key: job[key] for key in ("machine_name", "setup_mins", "basic_hrs", "prog_hrs", "step_name", "step_progress")})
         else:
             # Compare forecasts from the SAME snapshot and clock, not stale stored baselines.
@@ -16743,7 +16788,8 @@ def prepare_process_edit(case, steps, raw_jobs, frame, now, cancel_remaining_to_
                 raise ValueError(f"คิวที่ได้รับผลกระทบ ID {job_id} แผน {job.get('plan_code')} เครื่อง {job['machine_name']} มีประวัติเริ่มงานแล้ว กรุณาตรวจสถานะคิวนี้ก่อน ยังไม่ได้บันทึก")
         patches.append({"id": job_id, "payload": patch})
         preview.append({"แผน": job.get("plan_code"), "Drawing": job.get("drawing_name"), "ID คิว": job_id,
-                        "เครื่อง": job["machine_name"], "เริ่มใหม่": start, "จบใหม่": finish,
+                        "เครื่อง": job["machine_name"], "Process หลังแก้": next((item["name"] for item in kept if item["job_id"] == job_id), "–"),
+                        "ขั้นตอนในใบจ่ายคิวหลังแก้": job.get("step_name"), "เริ่มใหม่": start, "จบใหม่": finish,
                         "ผล": "Process ที่แก้ไข" if job_id in target_ids else "คิวที่ได้รับผลกระทบ"})
     if not target_ids.issubset({item["id"] for item in patches}):
         raise ValueError("คำนวณคิวเป้าหมายไม่ครบ ยังไม่บันทึก")
@@ -16751,7 +16797,7 @@ def prepare_process_edit(case, steps, raw_jobs, frame, now, cancel_remaining_to_
     return {"case_id": case["id"], "expected_cycle": case["cycle"], "expected_status": case["status"],
             "cancel_remaining_to_qc": bool(cancel_remaining_to_qc and not kept),
             "expected_steps": cycle_steps, "expected_jobs": snapshots, "steps": kept, "patches": patches,
-            "preview_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "preview_at": now.strftime("%Y-%m-%d %H:%M:%S"), "process_name_sync_version": 1,
             "expected_calendar": [{"effective_date":day.isoformat(),"mode":mode} for day, mode in calendar_changes()]}, preview, deleted
 
 
@@ -16845,7 +16891,7 @@ def render_process_route_editor(case, steps, prefix, *, opened=False):
     if st.session_state.get("user_role") != "admin" or case.get("status") not in ("producing", "reworking"):
         return
     with st.expander(f"🛠️ แผน {case['plan_code']} | Drawing {case['drawing_name']} — ขั้นตอนผลิตเดิม", expanded=opened):
-        key = f"{prefix}_process_edit_{case['id']}_{case['cycle']}_waiting_v4"
+        key = f"{prefix}_process_edit_{case['id']}_{case['cycle']}_waiting_v5_name_sync"
         if not opened and not st.checkbox("แสดงข้อมูลเดิมและเปิดแก้ไข Process ของ Drawing นี้", key=key+"_open"):
             return
         raw_jobs = read_all_job_rows(st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/cnc_jobs", get_supabase_headers())
@@ -16880,6 +16926,7 @@ def render_process_route_editor(case, steps, prefix, *, opened=False):
         st.caption("ตารางด้านบนเป็นข้อมูลที่บันทึกไว้เดิม การเปลี่ยนเครื่องหรือติ๊กเลือกลบด้านล่างยังไม่แก้ข้อมูลจนกดยืนยันบันทึก")
         st.markdown("**2. แก้ไขเฉพาะ Process ที่ระบุผิด**")
         st.caption("แสดงเฉพาะ Process ที่แก้ไขได้จากตาราง 1 • งานรอคิวที่ยกเลิก Start ผิดแล้ว หรือมีประวัติย้ายเครื่องแต่ไม่มีเวลาผลิตจริง แก้ไขได้โดยเก็บประวัติเดิม • ขั้นที่ล็อกดูเหตุผลในตาราง 1")
+        st.caption("เมื่อบันทึก Process ที่มีขั้นตอนย่อยเดียว ชื่อในใบจ่ายคิวจะตามชื่อ Process ให้ตรงกัน • Process ที่มีหลายขั้นตอนย่อยยังเก็บรายละเอียดแต่ละขั้นไว้")
         has_remaining_cancel = render_process_remaining_cancel(case, current, raw_jobs, key)
         if not editable:
             if not has_remaining_cancel:
@@ -16901,7 +16948,7 @@ def render_process_route_editor(case, steps, prefix, *, opened=False):
         if all_removed:
             st.warning("กำลังยกเลิกทุก Process ที่เหลือ คิวเหล่านี้จะถูกลบ โดยเก็บประวัติการแก้ไข และส่ง Drawing ไปรอตรวจ QC หากทุกขั้นก่อนหน้าเสร็จจริงแล้ว")
             cancel_to_qc = st.checkbox("ยืนยันยกเลิกทุก Process ที่ยังไม่เริ่ม และส่ง Drawing นี้รอตรวจ QC", key=key+"_cancel_to_qc")
-        signature = hashlib.sha256(b"process-scope-v4"+frame.to_json(force_ascii=False).encode()+json.dumps(steps,sort_keys=True,default=str).encode()+repr((calendar_changes(),calendar_holidays())).encode()+str(cancel_to_qc).encode()).hexdigest()
+        signature = hashlib.sha256(b"process-scope-v5-name-sync"+frame.to_json(force_ascii=False).encode()+json.dumps(steps,sort_keys=True,default=str).encode()+repr((calendar_changes(),calendar_holidays())).encode()+str(cancel_to_qc).encode()).hexdigest()
         if st.button("3. แสดงผลหลังแก้ไข / รายการที่จะลบ", type="primary", key=key+"_preview"):
             try:
                 payload, preview, deleted = prepare_process_edit(case, steps, raw_jobs, frame, get_bangkok_now().replace(tzinfo=None), cancel_remaining_to_qc=cancel_to_qc)
@@ -16929,11 +16976,22 @@ def render_process_route_editor(case, steps, prefix, *, opened=False):
                 st.error("กรุณาระบุผู้แก้ไขและเหตุผล")
                 return
             try:
-                response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/rpc/tpc_edit_pending_processes", headers=flow_api_headers(write=True),
+                response = requests.post(st.secrets["SUPABASE_URL"].rstrip("/")+"/rest/v1/rpc/tpc_edit_pending_processes_v2", headers=flow_api_headers(write=True),
                                          json={"p_data":{**payload,"actor":actor.strip(),"reason":reason.strip()}}, timeout=40)
-                if response.status_code != 200 or response.json().get("ok") is not True:
-                    message = response.json().get("message", "ไม่สามารถยืนยันการบันทึก")
-                    st.error("ยังไม่บันทึกการแก้ไข: " + safe_str(message) + " • หากยังไม่ติดตั้ง ให้รัน SQL แก้ไข Process ในเมนูตั้งค่าและเครื่องมือผู้ดูแล")
+                try:
+                    receipt = response.json()
+                except ValueError:
+                    receipt = {}
+                receipt = receipt if isinstance(receipt, dict) else {}
+                expected_synced = sum(bool(item.get("sync_single_step_name")) for item in payload["steps"])
+                if (response.status_code != 200 or receipt.get("ok") is not True
+                        or receipt.get("process_name_sync_version") != 1
+                        or str(receipt.get("case_id")) != str(case["id"])
+                        or receipt.get("synchronized_single_steps") != expected_synced):
+                    message = receipt.get("message", "ยังยืนยันผลไม่ได้ กรุณาโหลดข้อมูลล่าสุดก่อนลองซ้ำ")
+                    if response.status_code == 404 or receipt.get("code") == "PGRST202":
+                        message = "ให้รัน TPC_Process_Name_Sync_299.sql แล้วโหลดตารางใหม่ก่อนตรวจและบันทึกอีกครั้ง"
+                    st.error("ยังไม่ยืนยันการแก้ไข: " + safe_str(message))
                     st.session_state.pop(key+"_draft", None)
                     return
                 for state_key in list(st.session_state):
@@ -17026,6 +17084,7 @@ def render_flow_installation_downloads(prefix):
         ("แก้เวลาและนาทีผู้ดูแลแบบบันทึกพร้อมกัน", TPC_ADMIN_TIMING_UPDATE_SQL, "TPC_Admin_Timing_Update.sql"),
         ("ซิงก์เครื่องคิวงานกับเส้นทางผลิต และปรับรายการค้างที่ยังไม่เสร็จ", TPC_ROUTE_MACHINE_SYNC_SQL, "TPC_Route_Machine_Sync.sql"),
         ("แก้ไข/ลบ Process ที่ยังไม่เริ่ม พร้อมปรับคิว", TPC_PROCESS_EDIT_SQL, "TPC_Process_Edit_Setup.sql"),
+        ("แก้ชื่อ Process ให้ตรงใบจ่ายคิว (299)", TPC_PROCESS_NAME_SYNC_SQL, "TPC_Process_Name_Sync_299.sql"),
         ("ยกเลิกเฉพาะ Step ที่เหลือ เก็บประวัติส่วนที่ทำแล้ว", TPC_CANCEL_REMAINING_PROCESS_SQL, "TPC_Cancel_Remaining_Process_Steps.sql"),
         ("แก้ผล QC ผ่านที่กดผิด พร้อมจัดคิวแก้ไข", TPC_QC_CORRECTION_SQL, "TPC_QC_NG_Correction_Fix.sql"),
         ("แจ้ง NG สำหรับผู้ปฏิบัติงาน QC", TPC_OPERATOR_NG_SQL, "TPC_Operator_QC_NG_Setup.sql"),
