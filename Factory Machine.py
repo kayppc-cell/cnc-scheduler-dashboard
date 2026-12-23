@@ -17855,9 +17855,88 @@ def tpc_toggle_lazy_panel(panel):
     st.session_state[key] = not is_open
 
 
+def production_editor_has_changes(displayed_rows, edits):
+    """Compare native editor deltas with their displayed seed, not the moving forecast."""
+    import math
+    if not isinstance(edits, dict):
+        return False
+    if edits.get("deleted_rows"):
+        return True
+
+    def blank(value):
+        return value is None or (isinstance(value, str) and not value.strip()) or (
+            not isinstance(value, (dict, list, tuple)) and bool(pd.isna(value)))
+
+    def meaningful(values):
+        return any(not blank(value) and not (column == "ลบ" and value is False)
+                   for column, value in values.items())
+
+    for row in edits.get("added_rows") or []:
+        if not isinstance(row, dict) or meaningful(row):
+            return True
+    rows = displayed_rows if isinstance(displayed_rows, pd.DataFrame) else None
+    selected = {} if rows is None or "ลบ" not in rows else {
+        index: bool(value) if not blank(value) else False
+        for index, value in enumerate(rows["ลบ"].tolist())}
+    for raw_index, values in (edits.get("edited_rows") or {}).items():
+        if not isinstance(values, dict):
+            return True
+        if not values:
+            continue
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError):
+            return True
+        if rows is None or not 0 <= index < len(rows):
+            if meaningful(values):
+                return True
+            continue
+        original = rows.iloc[index]
+        for column, value in values.items():
+            if column == "ลบ":
+                selected[index] = bool(value) if not blank(value) else False
+                continue
+            if column not in rows.columns:
+                return True
+            before = original[column]
+            if blank(before) or blank(value):
+                if blank(before) != blank(value):
+                    return True
+                continue
+            if column in ("จำนวน", "Setup (น.)", "Basic (น.)", "โปรแกรม (น.)"):
+                try:
+                    old_number, new_number = float(before), float(value)
+                    if not (math.isfinite(old_number) and math.isfinite(new_number)) or abs(old_number-new_number) > 0.0001:
+                        return True
+                except (TypeError, ValueError):
+                    return True
+            elif column == "วัน-เวลาขึ้นงาน":
+                old_time, new_time = parse_flexible_datetime(before), parse_flexible_datetime(value)
+                if old_time is None or new_time is None:
+                    if safe_str(before).strip() != safe_str(value).strip():
+                        return True
+                elif old_time.replace(second=0, microsecond=0) != new_time.replace(second=0, microsecond=0):
+                    return True
+            elif normalize_filter_key(before) != normalize_filter_key(value):
+                return True
+    return any(selected.values())
+
+
+def reset_production_editor_if_requested():
+    """Consume only confirmed-save/cancel resets before navigation or delta capture."""
+    if not st.session_state.pop("reset_cnc_editor_after_manual_save", False):
+        return
+    for key in ("editor_cnc_jobs_grid_main", "editor_cnc_jobs_grid_main_row_ids",
+                "_tpc_production_editor_displayed_rows", "_tpc_production_editor_displayed_scope"):
+        st.session_state.pop(key, None)
+    st.session_state.active_select_all = False
+
+
 def dashboard_table_has_unsaved_edits():
-    edits = st.session_state.get("editor_cnc_jobs_grid_main", {})
-    return st.session_state.get("tpc_dashboard_table") == "editor" and isinstance(edits, dict) and bool(edits.get("added_rows") or edits.get("deleted_rows") or edits.get("edited_rows"))
+    if st.session_state.get("tpc_dashboard_table") != "editor" or st.session_state.get("reset_cnc_editor_after_manual_save", False):
+        return False
+    return production_editor_has_changes(st.session_state.get("_tpc_production_editor_displayed_rows"),
+                                         st.session_state.get("editor_cnc_jobs_grid_main", {}))
 
 
 def select_dashboard_tool(key, option):
@@ -17879,6 +17958,7 @@ def select_dashboard_table(panel):
 
 
 def render_dashboard_table_menu():
+    reset_production_editor_if_requested()
     labels = {"editor":"📝 รายการสั่งผลิต", "work_order":"📋 คิวงานหน้าเครื่อง", "charts":"📈 กราฟเวลาผลิต", "history":"✅ ประวัติงานเสร็จ", "cost":"💰 ชั่วโมงและต้นทุน"}
     selected = st.session_state.get("tpc_dashboard_table")
     unsaved = dashboard_table_has_unsaved_edits()
@@ -17889,7 +17969,7 @@ def render_dashboard_table_menu():
     if unsaved:
         st.warning("มีข้อมูลแก้ไขค้างอยู่ กรุณาบันทึกหรือยกเลิกก่อนเปลี่ยนเมนู")
         if st.button("ยกเลิกการแก้ไขที่ยังไม่บันทึก",key="tpc_table_cancel_edits"):
-            st.session_state.pop("editor_cnc_jobs_grid_main",None)
+            st.session_state.reset_cnc_editor_after_manual_save = True
             st.rerun()
     elif selected not in labels:
         st.caption("เลือกเมนูเพื่อเปิดตารางหรือกราฟที่ต้องการ")
@@ -19788,6 +19868,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 if not tpc_lazy_panel_is_open('editor', 'รายการสั่งผลิต'):
                     return
                 is_admin = st.session_state.get("user_role") == "admin"
+                reset_production_editor_if_requested()
                 # Capture the submitted delta and its displayed ID mapping before data_editor
                 # can reset itself when the live forecast changes on this submit rerun.
                 pending_drawing_delta = copy.deepcopy(st.session_state.get("editor_cnc_jobs_grid_main", {}))
@@ -19801,9 +19882,6 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                 drawing_rename_saved = st.session_state.pop("drawing_rename_saved", None)
                 if drawing_rename_saved:
                     st.success(drawing_rename_saved)
-                if st.session_state.pop("reset_cnc_editor_after_manual_save", False):
-                    st.session_state.pop("editor_cnc_jobs_grid_main", None)
-
                 calc_df, active_jobs_editor_df = dashboard_fragment_queue(calc_df)
                 if active_jobs_editor_df.empty:
                     # An empty queue keeps the manual-entry grid, with text date columns.
@@ -20450,6 +20528,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                                 del_success = delete_selected_production_jobs(active_to_delete)
                                 if del_success:
                                     st.session_state.active_select_all = False
+                                    st.session_state.reset_cnc_editor_after_manual_save = True
                                     st.cache_data.clear()
                                     st.session_state.scroll_to_bottom = True
                                     st.toast("ลบรายการที่เลือกเรียบร้อยแล้ว", icon="🗑️")
