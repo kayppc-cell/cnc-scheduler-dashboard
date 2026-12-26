@@ -8192,6 +8192,91 @@ def render_project_master_dashboard(calc_df, is_admin, read_only=False, chart_on
             '<div class="project-responsive-mobile">' + "".join(mobile_cards) + "</div></div>"
         st.markdown(responsive_project_html, unsafe_allow_html=True)
 
+def build_work_order_mobile_cards(rows, now):
+    """Read-only cards from the already filtered and ordered Work Order projection."""
+    def text(value):
+        return html.escape(safe_str(value, "–"))
+
+    def clock(value):
+        parsed = first_valid_datetime(value)
+        return text(parsed.strftime("%d/%m/%Y %H:%M") if parsed is not None else "–")
+
+    def number(value):
+        return text(f"{safe_float(value, 0):g}")
+
+    cards = []
+    records = rows.to_dict("records") if isinstance(rows, pd.DataFrame) else rows
+    for row in records:
+        status = safe_str(row.get("สถานะ"), "–")
+        color = "#1D4ED8" if "กำลังผลิต" in status else "#B45309" if any(word in status for word in ("พักงาน", "รอวัสดุ")) else "#C2410C"
+        finish = first_valid_datetime(row.get("_dt_finish", row.get("จบงานตามแผน")))
+        late = is_deadline_active_status(status) and finish is not None and finish < now
+        if late:
+            color = "#B91C1C"
+        details = "".join(
+            '<div><dt>' + label + '</dt><dd>' + value + '</dd></div>'
+            for label, value in [
+                ("ประเภทงาน", text(row.get("ประเภทงาน"))),
+                ("จำนวน / วัสดุ", number(row.get("จำนวน")) + " ชิ้น · " + text(row.get("วัสดุ"))),
+                ("Baseline", clock(row.get("กำหนดพร้อมขึ้นงาน"))),
+                ("Setup", number(row.get("Setup (น.)")) + " นาที"),
+                ("Basic", number(row.get("Basic (น.)")) + " นาที"),
+                ("โปรแกรม", number(row.get("โปรแกรม (น.)")) + " นาที"),
+                ("เวลารวมตามแผน", number(row.get("รวม (ชม.)")) + " ชม."),
+            ])
+        cards.append(
+            f'<article class="tpc-wo-mobile-card" style="border-left-color:{color}">'
+            '<header><strong>' + text(row.get("เครื่องจักร / แผนก")) + '</strong><span class="tpc-wo-queue">' + text(row.get("ลำดับคิว")) + '</span></header>'
+            f'<div class="tpc-wo-status" style="color:{color}">' + text(status) + (' · เกินแผน' if late else '') + '</div>'
+            '<div class="tpc-wo-plan">แผน ' + text(row.get("แผนงาน")) + '</div>'
+            '<h4>' + text(row.get("ชื่อ Drawing.")) + '</h4>'
+            '<div class="tpc-wo-step">' + text(row.get("ขั้นตอน (Step)")) + '</div>'
+            '<div class="tpc-wo-process">' + text(row.get("Process")) + '</div>'
+            '<div class="tpc-wo-times"><div><span>เริ่มแผน</span><strong>' + clock(row.get("เริ่มขึ้นงานตามแผน")) + '</strong></div><div><span>จบแผน</span><strong>' + clock(row.get("จบงานตามแผน")) + '</strong></div></div>'
+            '<details><summary>ดูรายละเอียดคิว</summary><dl>' + details + '</dl></details></article>')
+    style = '''<style>
+.tpc-wo-mobile-list{width:100%;max-width:100%;min-width:0;color:#14263F}
+.tpc-wo-mobile-card{box-sizing:border-box;width:100%;max-width:100%;min-width:0;margin:0 0 12px;padding:14px;background:#FFFFFF;color:#14263F;border:1px solid #CBD5E1;border-left:5px solid #1D4ED8;border-radius:13px;box-shadow:0 2px 7px rgba(15,23,42,.06);font-size:15px;line-height:1.5;overflow-wrap:anywhere;word-break:normal}
+.tpc-wo-mobile-card *{box-sizing:border-box;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.tpc-wo-mobile-card header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;color:#14263F;font-size:15px}
+.tpc-wo-mobile-card header>strong{flex:1}
+.tpc-wo-mobile-card .tpc-wo-queue{flex:none;padding:3px 9px;border-radius:8px;background:#E6EEFF;color:#1E3A8A;font-weight:800;font-size:14px}
+.tpc-wo-mobile-card .tpc-wo-status{margin-top:8px;font-weight:800}
+.tpc-wo-mobile-card .tpc-wo-plan{margin-top:8px;color:#475569;font-size:13px}
+.tpc-wo-mobile-card h4{margin:2px 0 8px;padding:0;color:#14263F;font-size:17px!important;font-weight:800;line-height:1.4!important}
+.tpc-wo-mobile-card .tpc-wo-step{color:#14263F;font-weight:650}
+.tpc-wo-mobile-card .tpc-wo-process{margin-top:4px;padding:7px 9px;background:#EFF4FC;color:#334155;border-radius:7px;font-size:13px}
+.tpc-wo-mobile-card .tpc-wo-times{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:12px;padding-top:10px;border-top:1px solid #E2E8F0}
+.tpc-wo-mobile-card .tpc-wo-times span{display:block;color:#475569;font-size:12px}
+.tpc-wo-mobile-card .tpc-wo-times strong{display:block;color:#14263F;font-size:14px;font-variant-numeric:tabular-nums}
+.tpc-wo-mobile-card details{margin-top:9px;border-top:1px solid #E2E8F0;color:#14263F}
+.tpc-wo-mobile-card summary{min-height:44px;padding:11px 0;color:#1D4ED8;font-weight:700;cursor:pointer}
+.tpc-wo-mobile-card dl{margin:0;color:#14263F}
+.tpc-wo-mobile-card dl>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);gap:9px;padding:6px 0;border-top:1px solid #F1F5F9}
+.tpc-wo-mobile-card dt{color:#475569}.tpc-wo-mobile-card dd{margin:0;color:#14263F;text-align:right}
+</style>'''
+    return style + '<div class="tpc-wo-mobile-list">' + "".join(cards) + '</div>'
+
+
+def render_work_order_mobile_cards(rows, filter_scope, now):
+    """Paginate presentation only; keep complete filtered rows for the existing PDF."""
+    if rows.empty:
+        st.info("ไม่พบคิวตามตัวกรองที่เลือก")
+        return
+    size = st.selectbox("จำนวนคิวต่อหน้า", [10, 20], key="wo_mobile_page_size_301")
+    scope = tuple(filter_scope) + (size,)
+    page_key = "wo_mobile_page_301"
+    pages = max(1, (len(rows) + size - 1) // size)
+    if st.session_state.get("_wo_mobile_filter_scope_301") != scope or st.session_state.get(page_key, 1) not in range(1, pages + 1):
+        st.session_state[page_key] = 1
+    st.session_state["_wo_mobile_filter_scope_301"] = scope
+    page = st.selectbox("หน้ารายการคิว", range(1, pages + 1), key=page_key,
+                        format_func=lambda value: f"หน้า {value} / {pages}")
+    start = (page - 1) * size
+    st.caption(f"คิวที่แสดง {start + 1}–{min(start + size, len(rows))} จาก {len(rows):,} รายการ • PDF รวมทุกคิวตามตัวกรอง")
+    st.markdown(build_work_order_mobile_cards(rows.iloc[start:start + size], now), unsafe_allow_html=True)
+
+
 def render_work_order_readonly(source_df, precomputed_chain=None):
     """แสดงใบจ่ายคิวงานสำหรับติดตามเท่านั้น ไม่มีคำสั่งแก้ไข/บันทึก/ลบ"""
     device_mode = get_device_mode()
@@ -20683,17 +20768,20 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                     ("WAITING", "🟧 รอคิว"), ("HOLD", "🟨 พักงาน"),
                     ("WARN", f"🟡 ใกล้เสร็จ {warn_count}"), ("LATE", f"🔴 เกินแผน {late_count}")
                 ]
-                for btn_col, (filter_key, filter_label) in zip(st.columns(6), wo_filter_buttons):
-                    with btn_col:
-                        if st.button(
-                            filter_label,
-                            key=f"btn_wo_quick_{filter_key}",
-                            type="primary" if selected_wo_filter == filter_key else "secondary",
-                            use_container_width=True
-                        ):
-                            st.session_state.wo_color_filter = filter_key
-                            # คงค่าตัวกรอง dropdown ไว้ และนำปุ่มสถานะมากรองร่วมกันในรอบนี้
-                            selected_wo_filter = filter_key
+                mobile_work_order = get_device_mode() == "mobile"
+                quick_columns = 2 if mobile_work_order else 6
+                for offset in range(0, len(wo_filter_buttons), quick_columns):
+                    for btn_col, (filter_key, filter_label) in zip(st.columns(quick_columns), wo_filter_buttons[offset:offset + quick_columns]):
+                        with btn_col:
+                            if st.button(
+                                filter_label,
+                                key=f"btn_wo_quick_{filter_key}",
+                                type="primary" if selected_wo_filter == filter_key else "secondary",
+                                use_container_width=True
+                            ):
+                                st.session_state.wo_color_filter = filter_key
+                                # Preserve the same filters and queue projection on all devices.
+                                selected_wo_filter = filter_key
 
                 df_display = df_wo_direct.copy()
                 wo_status_text = df_display["สถานะ"].astype(str)
@@ -20724,7 +20812,7 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
                         return False
                     df_display = df_display[df_display.apply(is_late_row, axis=1)]
 
-                wo_sel1, wo_sel2, wo_sel3, wo_sel4 = st.columns([1.2, 1, 1.5, 0.9])
+                wo_sel1, wo_sel2, wo_sel3, wo_sel4 = tpc_filter_columns([1.2, 1, 1.5, 0.9])
                 def select_wo_table_filter(source, column, label, all_label, key, parents, container):
                     options = [all_label] + sorted(source[column].dropna().astype(str).unique().tolist())
                     scope_key = key + "_filter_scope"
@@ -20756,39 +20844,43 @@ elif st.session_state.current_view == "📊 แดชบอร์ดภาพร
 
                 display_cols = [c for c in df_display.columns if c not in ["_dt_start", "_dt_finish", "_sort_key", "กำหนดพร้อมขึ้นงาน (Baseline)"]]
 
-                styled_df_display = df_display[display_cols].style.apply(
-                    highlight_running_deadlines,
-                    planned_finish_map=wo_finish_map,
-                    axis=1
-                )
+                if mobile_work_order:
+                    render_work_order_mobile_cards(df_display,
+                        (selected_wo_filter, selected_wo_machine, selected_wo_plan, selected_wo_drawing, selected_wo_material), now_check)
+                else:
+                    styled_df_display = df_display[display_cols].style.apply(
+                        highlight_running_deadlines,
+                        planned_finish_map=wo_finish_map,
+                        axis=1
+                    )
 
-                st.dataframe(
-                    styled_df_display,
-                    column_order=['เครื่องจักร / แผนก', 'ลำดับคิว', 'สถานะ', 'ประเภทงาน', 'แผนงาน', 'ชื่อ Drawing.', 'จำนวน', 'วัสดุ', 'ขั้นตอน (Step)', 'Process', 'กำหนดพร้อมขึ้นงาน', 'เริ่มขึ้นงานตามแผน', 'จบงานตามแผน', 'Setup (น.)', 'Basic (น.)', 'โปรแกรม (น.)', 'รวม (ชม.)'],
-                    column_config={
-                        "ID": None, "flow_case_id": None,
-                                "Process": st.column_config.TextColumn("Process / การรับงาน", width=220, disabled=True),
-                        "เครื่องจักร / แผนก": st.column_config.TextColumn("เครื่องจักร", width=115),
-                        "ลำดับคิว": st.column_config.TextColumn("คิว", width=60),
-                        "สถานะ": st.column_config.TextColumn("สถานะ", width=105),
-                        "ประเภทงาน": st.column_config.TextColumn("ประเภท", width=90),
-                        "แผนงาน": st.column_config.TextColumn("แผนงาน", width=75),
-                        "ชื่อ Drawing.": st.column_config.TextColumn("Drawing", width=145),
-                        "จำนวน": st.column_config.NumberColumn("จำนวน", width=55, format="%d"),
-                        "วัสดุ": st.column_config.TextColumn("วัสดุ", width=60),
-                        "ขั้นตอน (Step)": st.column_config.TextColumn("ขั้นตอน", width=125),
-                        "กำหนดพร้อมขึ้นงาน": st.column_config.TextColumn("Baseline", width=130),
-                        "เริ่มขึ้นงานตามแผน": st.column_config.TextColumn("เริ่มแผน", width=130),
-                        "จบงานตามแผน": st.column_config.TextColumn("จบแผน", width=130),
-                        "Setup (น.)": st.column_config.NumberColumn("Setup", width=65, format="%d"),
-                        "Basic (น.)": st.column_config.NumberColumn("Basic", width=65, format="%d"),
-                        "โปรแกรม (น.)": st.column_config.NumberColumn("โปรแกรม", width=75, format="%d"),
-                        "รวม (ชม.)": st.column_config.NumberColumn("รวม ชม.", width=70, format="%.2f"),
-                    },
-                    use_container_width=True,
-                    hide_index=True,
-                    row_height=30
-                )
+                    st.dataframe(
+                        styled_df_display,
+                        column_order=['เครื่องจักร / แผนก', 'ลำดับคิว', 'สถานะ', 'ประเภทงาน', 'แผนงาน', 'ชื่อ Drawing.', 'จำนวน', 'วัสดุ', 'ขั้นตอน (Step)', 'Process', 'กำหนดพร้อมขึ้นงาน', 'เริ่มขึ้นงานตามแผน', 'จบงานตามแผน', 'Setup (น.)', 'Basic (น.)', 'โปรแกรม (น.)', 'รวม (ชม.)'],
+                        column_config={
+                            "ID": None, "flow_case_id": None,
+                                    "Process": st.column_config.TextColumn("Process / การรับงาน", width=220, disabled=True),
+                            "เครื่องจักร / แผนก": st.column_config.TextColumn("เครื่องจักร", width=115),
+                            "ลำดับคิว": st.column_config.TextColumn("คิว", width=60),
+                            "สถานะ": st.column_config.TextColumn("สถานะ", width=105),
+                            "ประเภทงาน": st.column_config.TextColumn("ประเภท", width=90),
+                            "แผนงาน": st.column_config.TextColumn("แผนงาน", width=75),
+                            "ชื่อ Drawing.": st.column_config.TextColumn("Drawing", width=145),
+                            "จำนวน": st.column_config.NumberColumn("จำนวน", width=55, format="%d"),
+                            "วัสดุ": st.column_config.TextColumn("วัสดุ", width=60),
+                            "ขั้นตอน (Step)": st.column_config.TextColumn("ขั้นตอน", width=125),
+                            "กำหนดพร้อมขึ้นงาน": st.column_config.TextColumn("Baseline", width=130),
+                            "เริ่มขึ้นงานตามแผน": st.column_config.TextColumn("เริ่มแผน", width=130),
+                            "จบงานตามแผน": st.column_config.TextColumn("จบแผน", width=130),
+                            "Setup (น.)": st.column_config.NumberColumn("Setup", width=65, format="%d"),
+                            "Basic (น.)": st.column_config.NumberColumn("Basic", width=65, format="%d"),
+                            "โปรแกรม (น.)": st.column_config.NumberColumn("โปรแกรม", width=75, format="%d"),
+                            "รวม (ชม.)": st.column_config.NumberColumn("รวม ชม.", width=70, format="%.2f"),
+                        },
+                        use_container_width=True,
+                        hide_index=True,
+                        row_height=30
+                    )
 
                 if not df_display.empty:
                     wo_print_document = build_work_order_print_document(
